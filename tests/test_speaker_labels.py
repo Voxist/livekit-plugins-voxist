@@ -231,8 +231,10 @@ class TestLabelsWithFinals:
         got = finals(events)
         assert [(f.speaker_id, f.text) for f in got] == [(s, t) for s, t, _, _ in EXPECTED_TURNS]
         for f, (_, _, start, end) in zip(got, EXPECTED_TURNS, strict=True):
-            assert f.start_time == pytest.approx(start)
-            assert f.end_time == pytest.approx(end)
+            # livekit's start_time_offset is wall-clock based (about 1 us on
+            # 1.8.8 for a single connection), hence the tolerance.
+            assert f.start_time == pytest.approx(start, abs=0.05)
+            assert f.end_time == pytest.approx(end, abs=0.05)
         assert server.client_messages == [
             (1, {"config": {"diarize": True, "diarize_delivery": "with_transcript"}})
         ]
@@ -606,12 +608,18 @@ async def test_labelled_final_after_a_redial_is_on_the_stream_clock():
         await server.stop()
     got = finals(events)
     assert [f.speaker_id for f in got] == ["S1", "S2", "S1", "S2", "S1", "S2"]
-    # The second connection's times start at 0 again; livekit's own offset,
-    # which it moves on a retry, puts them after the first connection's.
+    # Each connection's times start at 0; the plugin adds livekit's
+    # start_time_offset as it stood, which livekit moves on a retry (by wall
+    # clock: for this burst of input it is not the audio duration). First
+    # connection: no offset yet. Second: the moved one, which is not ~0.
+    for f, (_, _, start, end) in zip(got[:2], EXPECTED_TURNS[:2], strict=True):
+        assert f.start_time == pytest.approx(start, abs=0.05)
+        assert f.end_time == pytest.approx(end, abs=0.05)
     offset = stream.start_time_offset
+    assert abs(offset) > 0.1
     for f, (_, _, start, end) in zip(got[2:], EXPECTED_TURNS, strict=True):
-        assert f.start_time == pytest.approx(start + offset)
-        assert f.end_time == pytest.approx(end + offset)
+        assert f.start_time == pytest.approx(start + offset, abs=0.05)
+        assert f.end_time == pytest.approx(end + offset, abs=0.05)
     assert server.client_messages[1][1]["config"]["diarize_session"] == (
         "PyuMHn1KTmucDxorPE1eb2fiG2U0A65Kt6k-irFg49c"
     )

@@ -100,6 +100,8 @@ stt = voxist.VoxistSTT(
     ssl_context=None,            # For a private-CA deployment; verification is never disabled
     validate_websocket=True,     # wait_for_initialization() / async with probe the WebSocket once
     flush_silence_seconds=0.4,   # Silence a mid-session flush() puts on the wire (0.1-3.0 s, 100 ms steps)
+    diarize=False,               # Speaker labels on finals (see below); off by default
+    max_speakers=None,           # With diarize: 1-8 speakers to tell apart
 )
 ```
 
@@ -124,6 +126,47 @@ def _on_user_state(ev):
     if ev.old_state == "speaking" and ev.new_state == "listening":
         stt.flush_streams()
 ```
+
+### Speaker labels
+
+For one microphone or one mixed track with several people on it (a meeting
+room, a consultation, a call recording played into a room), `diarize=True` says
+who spoke each part of a final. It is off by default, and a session without it
+is exactly what it was before the option existed.
+
+**A room with one track per participant doesn't need it**, nor does a voice
+agent: each track already has one speaker, and LiveKit already knows who it
+is. Leave it off there.
+
+```python
+stt = voxist.VoxistSTT(language="fr", diarize=True, max_speakers=2)
+
+async for ev in stream:
+    if ev.type == SpeechEventType.FINAL_TRANSCRIPT:
+        alt = ev.alternatives[0]
+        print(alt.speaker_id, alt.start_time, alt.end_time, alt.text)  # "S1" 0.64 3.0 "Bonjour, Madame, ..."
+```
+
+- One final can hold several speakers, so it is given as **one
+  `FINAL_TRANSCRIPT` per speaker turn**, each with `speaker_id` (`"S1"` to
+  `"S8"`, in order of first appearance; `None` where the speaker isn't known),
+  `start_time` and `end_time` in seconds of the stream's audio, and the turn's
+  text. Partials carry no speaker.
+- Each final is held until its speakers are known: at most 3 s, usually much
+  less. The end of a session also waits for the API's last labels (at most 3 s
+  more) instead of stopping 0.5 s after the last final.
+- `max_speakers` (1 to 8) is the most speakers to tell apart; a further voice
+  gets the number of the nearest one. `max_speakers=2` keeps a two-person call
+  to `S1` and `S2`, so a cough isn't a third speaker.
+- If the stream reconnects, the plugin asks to keep the same speaker numbers.
+  When the API can't, the numbers start again and the log says so: from then
+  on `S1` is not the `S1` before.
+- Labels never cost the transcript. If the account has no live labels, if the
+  API doesn't answer the request within 3 s, or if labelling stops during the
+  session, finals come without speakers and a warning is logged once.
+
+Live speaker labels need an API and an account that have them; elsewhere the
+option has no effect beyond that warning.
 
 ## Text-to-Speech (`VoxistTTS`)
 

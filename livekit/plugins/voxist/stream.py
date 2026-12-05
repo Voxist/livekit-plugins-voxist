@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from collections import deque
 from collections.abc import Awaitable, Iterator
@@ -221,7 +222,11 @@ def _reason_suffix(value: object) -> str:
 
 def _number(value: object) -> float | None:
     """A real number from a gateway field, or None (bool is not a number)."""
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
+    if (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    ):
         return float(value)
     return None
 
@@ -543,6 +548,8 @@ class VoxistSTTStream(RecognizeStream):
         # The engine's own "Done!" acknowledgement arrived on this socket.
         # Set by the receive task, read by the drain as a positive terminator.
         self._engine_acked_done = False
+        # When that "Done!" came (monotonic), for the labelled drain's quiet.
+        self._engine_acked_done_at: float | None = None
         self._session_complete = False
         self._audio_consumed = False
         self._final_received = False
@@ -616,16 +623,12 @@ class VoxistSTTStream(RecognizeStream):
         self._diarize_session: str | None = None
         # Log-once latch for a labelled final the plugin cannot read.
         self._unreadable_labels_seen = False
-        # Seconds of audio written to earlier sockets of this stream. The
-        # API's label times count from the start of the CURRENT socket, so
-        # this puts them back on the stream's own clock after a redial.
-        self._wire_seconds_sent = 0.0
-        self._wire_seconds_before_attempt = 0.0
         # Per ATTEMPT, reset in _run: the API answers once per connection.
         #   _diarization_status  "on", "off", or None before any answer
         #   _diarize_asked_at    when the request went out on this socket
         #   _diarize_unanswered_warned  log-once latch, see _note_labels_unanswered
         self._diarization_status: str | None = None
+        self._diarize_with_finals = False
         self._diarize_asked_at: float | None = None
         self._diarize_unanswered_warned = False
 
@@ -694,6 +697,7 @@ class VoxistSTTStream(RecognizeStream):
         # guard for this whole attempt.
         self._done_sent = False
         self._engine_acked_done = False
+        self._engine_acked_done_at = None
         self._transport_lookup_failed = False
         self._final_received_this_attempt = False
         self._interim_received_this_attempt = False
@@ -721,9 +725,9 @@ class VoxistSTTStream(RecognizeStream):
         # The label answer belongs to one connection; the diarize_session it
         # carried is session state and survives (see __init__).
         self._diarization_status = None
+        self._diarize_with_finals = False
         self._diarize_asked_at = None
         self._diarize_unanswered_warned = False
-        self._wire_seconds_before_attempt = self._wire_seconds_sent
 
         try:
             await self._run_attempt()
@@ -1049,12 +1053,15 @@ class VoxistSTTStream(RecognizeStream):
         # With speaker labels on, the API holds a final until its labels are
         # known, and "Done!" behind the last of them, each at most
         # DIARIZE_LABEL_WAIT_SECONDS: the backstop grows by that much.
-        deadline = time.monotonic() + self.SESSION_DRAIN_TIMEOUT_SECONDS
-        if self._labels_on:
-            deadline += DIARIZE_LABEL_WAIT_SECONDS
+        drain_started = time.monotonic()
 
         while True:
             now = time.monotonic()
+            # Recomputed each pass: the "on" can land after Done (the answer
+            # takes up to 2.5 s), and a short session then needs the wait too.
+            deadline = drain_started + self.SESSION_DRAIN_TIMEOUT_SECONDS
+            if self._labels_on:
+                deadline += DIARIZE_LABEL_WAIT_SECONDS
             # Read once per pass: the receive task can update these between
             # the tests below.
             last_transcript_at = self._last_final_at
@@ -1066,13 +1073,18 @@ class VoxistSTTStream(RecognizeStream):
                 # their labels, THEN "Done!". The idle margin below is not a
                 # terminator here - a held final can come later than it
                 # (the plugin's old 0.5 s stop would cut the last labels) -
-                # so "Done!" is waited for, then the same short quiet after
-                # the last final, which costs nothing when that final came
-                # earlier.
-                if self._engine_acked_done and (
-                    last_transcript_at is None
-                    or now - last_transcript_at >= self.POST_FINAL_IDLE_SECONDS
-                ):
+                # so "Done!" is waited for, then POST_FINAL_IDLE_SECONDS of
+                # quiet after the latest of "Done!", the last final and the
+                # last text-bearing partial. Not "Done!" alone: an ack that
+                # outran the engine's decode on a loaded pod has cut a final
+                # before (see the backstop below), and the API closing right
+                # after "done" makes the margin free in practice.
+                acked_at = self._engine_acked_done_at
+                if acked_at is not None and now - max(
+                    acked_at,
+                    last_transcript_at or acked_at,
+                    self._last_text_transcript_at or acked_at,
+                ) >= self.POST_FINAL_IDLE_SECONDS:
                     return self._outcome(
                         concluded=True,
                         detail=(
@@ -1177,7 +1189,9 @@ class VoxistSTTStream(RecognizeStream):
 
             done, _ = await asyncio.wait(
                 {recv_task},
-                timeout=min(self.DRAIN_POLL_INTERVAL_SECONDS, deadline - now),
+                timeout=max(
+                    0.0, min(self.DRAIN_POLL_INTERVAL_SECONDS, deadline - now)
+                ),
             )
             if done:
                 return None
@@ -2532,8 +2546,6 @@ class VoxistSTTStream(RecognizeStream):
         await self._send_with_timeout(
             self._ws.send_bytes(audio_bytes), "audio chunk"
         )
-        # Every chunk, ours included: the engine clocks all audio it gets.
-        self._wire_seconds_sent += len(audio_bytes) / (2 * self.WIRE_SAMPLE_RATE)
         if caller_audio:
             # Counted only once the send has actually completed: the bound
             # is about audio the server has received, not audio we queued.
@@ -2579,6 +2591,7 @@ class VoxistSTTStream(RecognizeStream):
                     # tasks share one event loop.
                     if self._done_sent:
                         self._engine_acked_done = True
+                        self._engine_acked_done_at = time.monotonic()
                         logger.debug(
                             f"Stream {self._session_id} engine acked Done"
                         )
@@ -2609,8 +2622,16 @@ class VoxistSTTStream(RecognizeStream):
 
     @property
     def _labels_on(self) -> bool:
-        """The API said "on" to speaker labels on this connection, and no "off" since."""
-        return self._diarize and self._diarization_status == "on"
+        """
+        The API said "on" to labels WITH the finals on this connection, and no
+        "off" since. Labels that follow a final are thrown away (LiveKit
+        cannot attach them), so they must not hold up the end of a session.
+        """
+        return (
+            self._diarize
+            and self._diarization_status == "on"
+            and self._diarize_with_finals
+        )
 
     def _on_diarization(self, data: dict) -> None:
         """
@@ -2634,15 +2655,17 @@ class VoxistSTTStream(RecognizeStream):
             session = data.get("diarize_session")
             if isinstance(session, str) and session:
                 self._diarize_session = session
+            self._diarize_with_finals = (
+                data.get("diarize_delivery") == DIARIZE_DELIVERY
+            )
             if data.get("restarted") is True:
                 logger.info(
                     f"Stream {self._session_id} speaker numbers start again: "
                     "the API lost the labelling state, so S1 from now on is "
                     "not the S1 before"
                 )
-            elif previous != "on":
-                delivery = data.get("diarize_delivery")
-                if delivery != DIARIZE_DELIVERY:
+            if previous != "on":
+                if not self._diarize_with_finals:
                     logger.warning(
                         f"Stream {self._session_id} speaker labels on, but "
                         "not delivered with the finals: transcripts will "
@@ -2703,14 +2726,20 @@ class VoxistSTTStream(RecognizeStream):
         """
         What turns a label time into the stream's time.
 
-        The API gives seconds of audio since THIS socket's engine began; the
-        audio of earlier sockets of the stream and livekit's own
-        start_time_offset (when the installed release has one) come before.
+        The API gives seconds of audio since THIS socket's engine began.
+        livekit's start_time_offset is the offset a provider's connection
+        times take, and livekit moves it itself when a retry opens a new
+        connection (by wall clock: 1.8.8 adds the time since the last
+        attempt, later releases anchor it on the first frame the attempt
+        reads), so it is all this needs. The engine's clock also counts the
+        silence a mid-session flush() puts on the wire (flush_silence_seconds
+        each), so after flushes label times run ahead of the caller's own
+        audio by that much.
         """
         offset = getattr(self, "start_time_offset", 0.0)
         if not isinstance(offset, (int, float)) or isinstance(offset, bool):
-            offset = 0.0
-        return float(offset) + self._wire_seconds_before_attempt
+            return 0.0
+        return float(offset)
 
     def _speaker_turns(self, data: dict) -> list[_SpeakerTurn] | None:
         """
@@ -2743,12 +2772,18 @@ class VoxistSTTStream(RecognizeStream):
                 break
             if shown is None or not shown.strip():
                 continue
+            start = _number(item.get("start"))
+            end = _number(item.get("end"))
+            if start is None or end is None or end < start:
+                # Times come as a pair or not at all: half of one would
+                # give an end before its start.
+                start = end = None
             turns.append(
                 _SpeakerTurn(
                     speaker=speaker or None,
                     text=shown.strip(),
-                    start=_number(item.get("start")),
-                    end=_number(item.get("end")),
+                    start=start,
+                    end=end,
                 )
             )
         if not readable:

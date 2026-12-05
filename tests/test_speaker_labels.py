@@ -462,9 +462,9 @@ class TestLabelledFinalEdges:
             (None, "Oui.", 1.0, 1.4),
         ]
 
-    async def test_times_count_the_audio_of_earlier_sockets(self):
+    async def test_times_take_livekits_start_time_offset(self):
         stream, ch = await bare_stream(diarize=True)
-        stream._wire_seconds_before_attempt = 7.5
+        stream.start_time_offset = 7.5
         await stream._process_result(
             {
                 **FINAL,
@@ -527,3 +527,133 @@ async def test_every_single_connection_example_replays_cleanly(example, caplog):
     joined = " ".join(f.text for f in got)
     assert joined == " ".join(expected)
     assert not any("unknown message type" in m for m in plugin_warnings(caplog))
+
+
+def _head_and_labelled_finals(example="with-transcript"):
+    """The config line and the "on" answer of an example, and its labelled finals."""
+    script = load_contract_example(example)[0]
+    head = [line for line in script if line["from"] == "client" and "message" in line] + [
+        line
+        for line in script
+        if line["from"] == "api" and line.get("message", {}).get("type") == "diarization"
+    ]
+    labelled = [
+        line
+        for line in script
+        if line["from"] == "api"
+        and line.get("message", {}).get("type") == "final"
+        and line["message"].get("text")
+    ]
+    return head, labelled
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("diarize", [False, True])
+async def test_done_ack_ahead_of_the_last_final_does_not_cut_it(diarize):
+    """'Done!' that outruns the engine's last final (a loaded pod), on an
+    engine that never closes: the final still arrives, labels on or off."""
+    head, labelled = _head_and_labelled_finals()
+    tail = [
+        {"conn": 1, "at": 0, "from": "client", "text": "Done"},
+        {"conn": 1, "at": 0.0, "from": "api", "text": "Done!"},
+        {**labelled[0], "at": 0.3},
+    ]
+    server = await start_server([head + tail], replay_time_scale=1.0)
+    try:
+        events = await run_session(server, 2.0, diarize=diarize)
+    finally:
+        await server.stop()
+    expected = (
+        [(s, t) for s, t, _, _ in EXPECTED_TURNS[:2]]
+        if diarize
+        else [(None, labelled[0]["message"]["text"].strip())]
+    )
+    assert [(f.speaker_id, f.text) for f in finals(events)] == expected
+
+
+@pytest.mark.integration
+async def test_labelled_final_after_a_redial_is_on_the_stream_clock():
+    """Labels with the finals on both sides of a cut: the second connection's
+    turns are labelled, with livekit's start_time_offset added to their
+    connection-relative times."""
+    script = load_contract_example("with-transcript")[0]
+    cut_at = next(
+        i
+        for i, line in enumerate(script)
+        if line["from"] == "client" and line.get("audio", {}).get("to") == 7
+    )
+    conn1 = script[: cut_at + 1] + [{"conn": 1, "at": 7.5, "from": "client", "close": 1006}]
+    server = await start_server([conn1, script])
+    stt = make_stt(server, diarize=True)
+    try:
+        stream = stt.stream(
+            conn_options=APIConnectOptions(max_retry=2, retry_interval=0.1, timeout=10)
+        )
+        task = asyncio.ensure_future(collect(stream))
+        for frame in frames(7.5):
+            stream.push_frame(frame)
+        for _ in range(200):
+            if server.connections_count >= 2:
+                break
+            await asyncio.sleep(0.05)
+        assert server.connections_count == 2
+        for frame in frames(14.3, start=7.5):
+            stream.push_frame(frame)
+        stream.end_input()
+        events = await task
+    finally:
+        await stt.aclose()
+        await server.stop()
+    got = finals(events)
+    assert [f.speaker_id for f in got] == ["S1", "S2", "S1", "S2", "S1", "S2"]
+    # The second connection's times start at 0 again; livekit's own offset,
+    # which it moves on a retry, puts them after the first connection's.
+    offset = stream.start_time_offset
+    for f, (_, _, start, end) in zip(got[2:], EXPECTED_TURNS, strict=True):
+        assert f.start_time == pytest.approx(start + offset)
+        assert f.end_time == pytest.approx(end + offset)
+    assert server.client_messages[1][1]["config"]["diarize_session"] == (
+        "PyuMHn1KTmucDxorPE1eb2fiG2U0A65Kt6k-irFg49c"
+    )
+
+
+class TestLabelEdgesAfterReview:
+    @pytest.mark.parametrize(
+        "times",
+        [
+            {"start": float("nan"), "end": 1.0},
+            {"start": 0.5, "end": float("inf")},
+            {"start": 0.5},
+            {"start": 1.0, "end": 0.5},
+        ],
+    )
+    async def test_bad_times_give_none_of_them(self, times):
+        stream, ch = await bare_stream(diarize=True)
+        await stream._process_result(
+            {**FINAL, "utterances": [{"speaker": "S1", "formatted_text": "Bonjour. Oui.", **times}]}
+        )
+        (got,) = emitted_finals(ch)
+        assert (got.speaker_id, got.start_time, got.end_time) == ("S1", 0.0, 0.0)
+
+    async def test_restarted_follow_answer_is_still_warned(self, caplog):
+        stream, _ = await bare_stream(diarize=True)
+        with caplog.at_level(logging.WARNING, logger=LOGGER):
+            await stream._process_result(
+                {
+                    "type": "diarization",
+                    "status": "on",
+                    "diarize_delivery": "follow",
+                    "restarted": True,
+                }
+            )
+        assert any("not delivered with the finals" in m for m in plugin_warnings(caplog))
+        assert stream._labels_on is False
+
+    async def test_with_finals_answer_turns_labels_on(self):
+        stream, _ = await bare_stream(diarize=True)
+        await stream._process_result(
+            {"type": "diarization", "status": "on", "diarize_delivery": "with_transcript"}
+        )
+        assert stream._labels_on is True
+        await stream._process_result({"type": "diarization", "status": "off", "reason": "stopped"})
+        assert stream._labels_on is False

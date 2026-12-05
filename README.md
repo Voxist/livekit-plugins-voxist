@@ -150,7 +150,9 @@ async for ev in stream:
 - One final can hold several speakers, so it is given as **one
   `FINAL_TRANSCRIPT` per speaker turn**, each with `speaker_id` (`"S1"` to
   `"S8"`, in order of first appearance; `None` where the speaker isn't known),
-  `start_time` and `end_time` in seconds of the stream's audio, and the turn's
+  `start_time` and `end_time` (the API's times plus LiveKit's
+  `start_time_offset`, which LiveKit moves on a reconnect; a `flush()` adds
+  its `flush_silence_seconds` of silence to that clock), and the turn's
   text. Partials carry no speaker.
 - Each final is held until its speakers are known: at most 3 s, usually much
   less. The end of a session also waits for the API's last labels (at most 3 s

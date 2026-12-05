@@ -92,3 +92,17 @@ DEFAULT_CONFIG = {
 # deleted the pool. VoxistSTT still ACCEPTS the argument, deprecated, so
 # existing callers keep working; advertising it as a default would suggest
 # it still does something.
+
+
+# Speaker labels on live transcripts: the /ws contract in asr-all,
+# docs/contracts/speaker-labels/live-ws.md (version 1).
+#: The most speakers the label model tells apart; max_speakers is 1 to this.
+DIARIZE_MAX_SPEAKERS = 8
+#: The only delivery this plugin asks for. LiveKit's speaker_id sits on the
+#: final transcript event itself, so the labels must come WITH the final
+#: (the API holds it until they are known) rather than follow it.
+DIARIZE_DELIVERY = "with_transcript"
+#: The contract's bound on every label wait: the answer to the config message
+#: (2.5 s, rounded up), a final held for its labels, and "Done!" held for the
+#: last labels.
+DIARIZE_LABEL_WAIT_SECONDS = 3.0

@@ -28,7 +28,12 @@ from .exceptions import (
     ConnectionError as VoxistConnectionError,
 )
 from .log import logger
-from .models import SUPPORTED_LANGUAGES, validate_language_format
+from .models import (
+    DIARIZE_DELIVERY,
+    DIARIZE_MAX_SPEAKERS,
+    SUPPORTED_LANGUAGES,
+    validate_language_format,
+)
 from .stream import VoxistSTTStream
 
 
@@ -198,6 +203,8 @@ class VoxistSTT(STT):
         hotwords: Sequence[str] | None = None,
         hotwords_score: float | None = None,
         flush_silence_seconds: float = VoxistSTTStream.SEGMENT_SILENCE_SECONDS,
+        diarize: bool = False,
+        max_speakers: int | None = None,
     ):
         """
         Initialize Voxist STT plugin.
@@ -270,17 +277,59 @@ class VoxistSTT(STT):
                 about a chunk late); a shorter value still moves the final
                 earlier by about the injected amount. The injected audio is
                 billed like any other.
+            diarize: Speaker labels on the transcripts (default False: off,
+                and nothing about the session changes). For one microphone or
+                one mixed track with several people on it. A room with one
+                track per participant already knows who speaks and does not
+                need it. Asks the API for labels WITH the finals: each final
+                is held until its speakers are known (at most 3 s, usually
+                much less), then given as one FINAL_TRANSCRIPT per speaker
+                turn, with SpeechData.speaker_id "S1" to "S8" (None when the
+                API could not tell), start_time and end_time. Partials carry
+                no speaker. The end of a session waits for the API's "Done!"
+                (at most 3 s more) so the last labels are not cut. If the
+                account has no live labels, or labelling stops, transcripts
+                go on without speakers and a warning is logged.
+            max_speakers: With diarize, the most speakers to tell apart, 1 to
+                8. None (default) lets the API use its own (8). A further
+                voice gets the number of the nearest one, so 2 keeps a
+                two-person call to S1 and S2 (a cough is not a third
+                speaker).
 
         Raises:
             ConfigurationError: If API key missing or invalid config
             LanguageNotSupportedError: If language not supported
         """
-        super().__init__(
-            capabilities=STTCapabilities(
-                streaming=True,
-                interim_results=interim_results
+        # Checked before super().__init__, which needs the capability.
+        # bool is an int subclass: True would otherwise pass as 1 speaker.
+        if not isinstance(diarize, bool):
+            raise ConfigurationError(
+                f"diarize must be True or False, got {diarize!r}"
             )
+        if max_speakers is not None and (
+            isinstance(max_speakers, bool)
+            or not isinstance(max_speakers, int)
+            or not 1 <= max_speakers <= DIARIZE_MAX_SPEAKERS
+        ):
+            raise ConfigurationError(
+                f"max_speakers must be 1-{DIARIZE_MAX_SPEAKERS} or None, "
+                f"got {max_speakers!r}"
+            )
+        if max_speakers is not None and not diarize:
+            logger.warning(
+                "max_speakers is ignored without diarize=True: no speaker "
+                "labels are asked for"
+            )
+
+        capabilities = STTCapabilities(
+            streaming=True,
+            interim_results=interim_results
         )
+        if diarize and hasattr(capabilities, "diarization"):
+            # Not a constructor argument on every supported livekit-agents
+            # release; set only when the field exists.
+            capabilities.diarization = True
+        super().__init__(capabilities=capabilities)
 
         # API Configuration
         self._api_key = api_key or os.environ.get("VOXIST_API_KEY")
@@ -357,6 +406,8 @@ class VoxistSTT(STT):
             "chunk_duration_ms": chunk_duration_ms,
             "stride_overlap_ms": stride_overlap_ms,
             "flush_silence_seconds": float(flush_silence_seconds),
+            "diarize": diarize,
+            "max_speakers": max_speakers if diarize else None,
         }
 
         self._base_url = base_url
@@ -861,9 +912,15 @@ class VoxistSTT(STT):
                 )
             return self._dialer
 
-    async def _dial(self, language: str):
+    async def _dial(self, language: str, *, diarize_session: str | None = None):
         """
         Open a WebSocket for one stream session.
+
+        Args:
+            language: The stream's language, sent on the URL.
+            diarize_session: With diarize, the id the API gave this stream's
+                previous connection (its last "on" answer), so a redial keeps
+                the speaker numbers. Never logged.
 
         Raises:
             AuthenticationError: The key was rejected (fatal, not retried).
@@ -886,16 +943,28 @@ class VoxistSTT(STT):
         ws = await dialer.dial(
             language, 16000, punctuation_mode=self._punctuation_mode
         )
+        # One config message, before any audio: the engine applies hotwords
+        # only while its stream has heard nothing, and the API takes a first
+        # diarize after the first audio frame as too late. Every dial (first
+        # attempt and each retry) goes through here, so a reconnect repeats
+        # all of it - an option the message leaves out takes its default, not
+        # the value of the connection before.
+        config: dict[str, object] = {}
         if self._hotwords:
-            # Before any audio: the engine applies the frame only while its
-            # stream has heard nothing. Every dial (first attempt and each
-            # retry) goes through here, so a reconnect repeats the list.
             # Terms containing "/" are not filtered here: the engine drops
             # them (it rewrites "/" to a newline) and the gateway reports them
             # back as rejected, so filtering is downstream by design.
-            config: dict[str, object] = {"hotwords": list(self._hotwords)}
+            config["hotwords"] = list(self._hotwords)
             if self._hotwords_score is not None:
                 config["hotwords_score"] = self._hotwords_score
+        if self._config["diarize"]:
+            config["diarize"] = True
+            config["diarize_delivery"] = DIARIZE_DELIVERY
+            if self._config["max_speakers"] is not None:
+                config["max_speakers"] = self._config["max_speakers"]
+            if diarize_session is not None:
+                config["diarize_session"] = diarize_session
+        if config:
             try:
                 await ws.send_str(json.dumps({"config": config}))
             except Exception as e:
@@ -911,11 +980,12 @@ class VoxistSTT(STT):
                 if code == 1008:
                     raise AuthenticationError(
                         "The gateway closed the socket with 1008 before the "
-                        "hotwords could be sent: the credential or the "
-                        "account was refused at the application layer."
+                        "config message (hotwords, speaker labels) could be "
+                        "sent: the credential or the account was refused at "
+                        "the application layer."
                     ) from e
                 raise VoxistConnectionError(
-                    f"Sending hotwords failed: {e}"
+                    f"Sending the config message failed: {e}"
                 ) from e
         return ws
 

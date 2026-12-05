@@ -1,12 +1,42 @@
 """Mock WebSocket server for integration testing."""
 
 import asyncio
+import contextlib
 import json
 import random
 from collections.abc import Callable
+from pathlib import Path
 
 import aiohttp
 from aiohttp import web
+
+#: Copies of the recorded examples of the speaker-label contract (asr-all
+#: docs/contracts/speaker-labels/examples/live/, copied verbatim at asr-all
+#: 2050fc521; live-ws.md there says how they were made).
+SPEAKER_LABEL_EXAMPLES = Path(__file__).parent / "speaker_labels"
+
+
+def load_contract_example(name_or_path: str | Path) -> list[list[dict]]:
+    """
+    A recorded /ws session of the speaker-label contract, ready for replay=.
+
+    One list per websocket connection (`conn` 1, 2...), holding that
+    connection's `client` and `api` lines in order. The `setup` line and the
+    `service` lines (what the label service told the API, never seen by a
+    client) are left out.
+    """
+    path = Path(name_or_path)
+    if not path.suffix:
+        path = SPEAKER_LABEL_EXAMPLES / f"{name_or_path}.ndjson"
+    conns: dict[int, list[dict]] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        if not raw.strip():
+            continue
+        line = json.loads(raw)
+        if line.get("from") not in ("client", "api"):
+            continue
+        conns.setdefault(line["conn"], []).append(line)
+    return [conns[k] for k in sorted(conns)]
 
 
 class MockVoxistServer:
@@ -68,6 +98,8 @@ class MockVoxistServer:
         responses: list[dict] | None = None,
         disconnect_after: int | None = None,
         variable_latency: bool = False,
+        replay: list[list[dict]] | None = None,
+        replay_time_scale: float = 0.0,
     ):
         """
         Initialize mock Voxist server.
@@ -124,6 +156,18 @@ class MockVoxistServer:
                               audio frames have arrived (reconnection testing)
             variable_latency: Randomise the scripted delay to 20-100ms instead
                               of honouring each response's "delay"
+            replay: A recorded session of the speaker-label contract, as
+                    load_contract_example() returns it: the Nth websocket
+                    gets the Nth connection's `api` lines, in order, each once
+                    the client lines before it have happened (its config
+                    messages, its audio up to `to` seconds - or "Done" - and
+                    its "Done"), as the contract's "To replay" asks. A
+                    `client` close (the client's connection was cut) closes
+                    the socket from here with 1011, before "Done". Replaces
+                    the engine model entirely. A client that sends audio
+                    without a config message passes the config lines.
+            replay_time_scale: Also keep the recorded gaps between `api` lines,
+                    times this factor (0, the default: send as soon as due).
         """
         self.port = port
         self.host = host
@@ -161,6 +205,11 @@ class MockVoxistServer:
         self.disconnect_after = disconnect_after
         self.variable_latency = variable_latency
         self._response_index = 0
+        self.replay = replay
+        self.replay_time_scale = replay_time_scale
+        # Every JSON message a client sent, as (connection number, message),
+        # in every mode: what the plugin asked for, e.g. speaker labels.
+        self.client_messages: list[tuple[int, dict]] = []
 
         self.app = web.Application()
         self.app.router.add_get("/websocket", self.token_handler)
@@ -271,6 +320,10 @@ class MockVoxistServer:
 
             self.connected_languages.append(request.query.get("lang"))
 
+            if self.replay is not None:
+                await self._replay_connection(ws, self.connections_count)
+                return ws
+
             # Engine-side segmentation state, mirroring banafo endpointing:
             # a run of silence after speech finalizes the segment.
             speech_bytes = 0
@@ -316,10 +369,14 @@ class MockVoxistServer:
 
                 if msg.type == aiohttp.WSMsgType.TEXT:
                     try:
-                        json.loads(msg.data)
+                        message = json.loads(msg.data)
                         # Config messages are accepted (the gateway supports
                         # them) but nothing here depends on one: lang and
                         # sample_rate arrive on the URL.
+                        if isinstance(message, dict):
+                            self.client_messages.append(
+                                (self.connections_count, message)
+                            )
                         continue
                     except json.JSONDecodeError:
                         pass
@@ -409,6 +466,101 @@ class MockVoxistServer:
                 await ws.close()
 
         return ws
+
+    async def _replay_connection(
+        self, ws: web.WebSocketResponse, conn: int
+    ) -> None:
+        """Play connection `conn` of self.replay on `ws` (see the replay argument)."""
+        script = self.replay[conn - 1] if conn <= len(self.replay) else []
+        configs = 0
+        audio_bytes = 0
+        done = False
+        changed = asyncio.Event()
+
+        async def read() -> None:
+            nonlocal configs, audio_bytes, done
+            async for msg in ws:
+                if msg.type == aiohttp.WSMsgType.BINARY:
+                    self.audio_frames_received += 1
+                    self.total_audio_bytes += len(msg.data)
+                    audio_bytes += len(msg.data)
+                elif msg.type == aiohttp.WSMsgType.TEXT:
+                    try:
+                        message = json.loads(msg.data)
+                    except json.JSONDecodeError:
+                        if "Done" in msg.data:
+                            self.done_received_count += 1
+                            done = True
+                    else:
+                        if isinstance(message, dict):
+                            self.client_messages.append((conn, message))
+                            configs += 1
+                changed.set()
+            changed.set()
+
+        reader = asyncio.create_task(read())
+        need_configs = 0
+        need_audio = 0.0
+        need_done = False
+        last_at: float | None = None
+
+        def due() -> bool:
+            if need_done and not done:
+                return False
+            # A client that went straight to audio (labels off: nothing to
+            # configure) has passed its config lines.
+            if configs < need_configs and not audio_bytes and not done:
+                return False
+            return done or audio_bytes >= need_audio * 32000  # 16 kHz Int16
+
+        async def wait_due() -> bool:
+            while not due():
+                if reader.done():
+                    return False
+                changed.clear()
+                await changed.wait()
+            return True
+
+        try:
+            for line in script:
+                if line["from"] == "client":
+                    if "message" in line:
+                        need_configs += 1
+                    elif "audio" in line:
+                        need_audio = max(need_audio, float(line["audio"]["to"]))
+                    elif line.get("text") == "Done":
+                        need_done = True
+                    elif "close" in line:
+                        # The client's connection was cut here: model the cut
+                        # from this side, before any "Done".
+                        if not await wait_due():
+                            return
+                        await ws.close(code=1011, message=b"replayed cut")
+                        return
+                    continue
+                if not await wait_due():
+                    return
+                if self.replay_time_scale and last_at is not None:
+                    await asyncio.sleep(
+                        max(0.0, line["at"] - last_at) * self.replay_time_scale
+                    )
+                last_at = line["at"]
+                if "message" in line:
+                    if line["message"].get("type") == "final":
+                        self.finals_sent += 1
+                    await ws.send_json(line["message"])
+                elif "text" in line:
+                    await ws.send_str(line["text"])
+                elif "close" in line:
+                    await ws.close(code=line["close"])
+                    return
+            # Script over without a close: hold the socket, as an engine that
+            # never closes does, until the client goes.
+            await reader
+        finally:
+            reader.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await reader
 
     async def start(self):
         """

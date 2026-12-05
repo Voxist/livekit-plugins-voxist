@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from collections import deque
 from collections.abc import Awaitable, Iterator
@@ -73,6 +74,7 @@ from .audio_processor import (
 from .exceptions import ConnectionError as VoxistConnectionError
 from .exceptions import TranscriptLostError
 from .log import logger
+from .models import DIARIZE_DELIVERY, DIARIZE_LABEL_WAIT_SECONDS
 
 if TYPE_CHECKING:
     from .stt import VoxistSTT
@@ -216,6 +218,27 @@ def _reason_suffix(value: object) -> str:
     if isinstance(value, str) and 0 < len(value) <= 40 and value.isidentifier():
         return f" reason={value}"
     return ""
+
+
+def _number(value: object) -> float | None:
+    """A real number from a gateway field, or None (bool is not a number)."""
+    if (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    ):
+        return float(value)
+    return None
+
+
+@dataclass(frozen=True)
+class _SpeakerTurn:
+    """One speaker turn of a labelled final: what one FINAL_TRANSCRIPT carries."""
+
+    speaker: str | None
+    text: str
+    start: float | None
+    end: float | None
 
 
 def _count(value: object) -> str:
@@ -525,6 +548,8 @@ class VoxistSTTStream(RecognizeStream):
         # The engine's own "Done!" acknowledgement arrived on this socket.
         # Set by the receive task, read by the drain as a positive terminator.
         self._engine_acked_done = False
+        # When that "Done!" came (monotonic), for the labelled drain's quiet.
+        self._engine_acked_done_at: float | None = None
         self._session_complete = False
         self._audio_consumed = False
         self._final_received = False
@@ -587,6 +612,25 @@ class VoxistSTTStream(RecognizeStream):
         # arbitrary epoch, so 0.0 is not a usable sentinel on a fresh host.
         self._dropped_frames = 0
         self._last_drop_log: float | None = None
+
+        # Speaker labels (asr-all docs/contracts/speaker-labels/live-ws.md).
+        # Off unless VoxistSTT(diarize=True); while off, none of this state is
+        # read and the session is exactly what it was before labels existed.
+        self._diarize = bool(config.get("diarize", False))
+        # SESSION scope: the diarize_session of the API's last "on" answer,
+        # sent again on every redial so the speaker numbers go on. Never
+        # logged: it lets the same account resume the labelling session.
+        self._diarize_session: str | None = None
+        # Log-once latch for a labelled final the plugin cannot read.
+        self._unreadable_labels_seen = False
+        # Per ATTEMPT, reset in _run: the API answers once per connection.
+        #   _diarization_status  "on", "off", or None before any answer
+        #   _diarize_asked_at    when the request went out on this socket
+        #   _diarize_unanswered_warned  log-once latch, see _note_labels_unanswered
+        self._diarization_status: str | None = None
+        self._diarize_with_finals = False
+        self._diarize_asked_at: float | None = None
+        self._diarize_unanswered_warned = False
 
         # Audio processor for format conversion and chunking
         self._audio_processor = AudioProcessor(
@@ -653,6 +697,7 @@ class VoxistSTTStream(RecognizeStream):
         # guard for this whole attempt.
         self._done_sent = False
         self._engine_acked_done = False
+        self._engine_acked_done_at = None
         self._transport_lookup_failed = False
         self._final_received_this_attempt = False
         self._interim_received_this_attempt = False
@@ -677,6 +722,12 @@ class VoxistSTTStream(RecognizeStream):
         self._finalized_segment = None
         # NOT stamped here: see the assignment after the dial in _run_attempt.
         self._attempt_started_at = time.monotonic()
+        # The label answer belongs to one connection; the diarize_session it
+        # carried is session state and survives (see __init__).
+        self._diarization_status = None
+        self._diarize_with_finals = False
+        self._diarize_asked_at = None
+        self._diarize_unanswered_warned = False
 
         try:
             await self._run_attempt()
@@ -778,7 +829,14 @@ class VoxistSTTStream(RecognizeStream):
             return
 
         try:
-            ws = await self._voxist_stt._dial(self._language)
+            if self._diarize:
+                ws = await self._voxist_stt._dial(
+                    self._language, diarize_session=self._diarize_session
+                )
+                # The config message went out inside _dial, before any audio.
+                self._diarize_asked_at = time.monotonic()
+            else:
+                ws = await self._voxist_stt._dial(self._language)
         except VoxistConnectionError as e:
             raise APIConnectionError(str(e)) from e
 
@@ -992,17 +1050,49 @@ class VoxistSTTStream(RecognizeStream):
         # full backstop and reported concluded=False on a final it had
         # actually delivered. A counter cannot alias.
         finals_before_done = self._finals_count_this_attempt
-        deadline = time.monotonic() + self.SESSION_DRAIN_TIMEOUT_SECONDS
+        # With speaker labels on, the API holds a final until its labels are
+        # known, and "Done!" behind the last of them, each at most
+        # DIARIZE_LABEL_WAIT_SECONDS: the backstop grows by that much.
+        drain_started = time.monotonic()
 
         while True:
             now = time.monotonic()
+            # Recomputed each pass: the "on" can land after Done (the answer
+            # takes up to 2.5 s), and a short session then needs the wait too.
+            deadline = drain_started + self.SESSION_DRAIN_TIMEOUT_SECONDS
+            if self._labels_on:
+                deadline += DIARIZE_LABEL_WAIT_SECONDS
             # Read once per pass: the receive task can update these between
             # the tests below.
             last_transcript_at = self._last_final_at
             answered_after_done = (
                 self._finals_count_this_attempt > finals_before_done
             )
-            if answered_after_done and last_transcript_at is not None:
+            if self._labels_on:
+                # The contract's end of a labelled session: the last finals,
+                # their labels, THEN "Done!". The idle margin below is not a
+                # terminator here - a held final can come later than it
+                # (the plugin's old 0.5 s stop would cut the last labels) -
+                # so "Done!" is waited for, then POST_FINAL_IDLE_SECONDS of
+                # quiet after the latest of "Done!", the last final and the
+                # last text-bearing partial. Not "Done!" alone: an ack that
+                # outran the engine's decode on a loaded pod has cut a final
+                # before (see the backstop below), and the API closing right
+                # after "done" makes the margin free in practice.
+                acked_at = self._engine_acked_done_at
+                if acked_at is not None and now - max(
+                    acked_at,
+                    last_transcript_at or acked_at,
+                    self._last_text_transcript_at or acked_at,
+                ) >= self.POST_FINAL_IDLE_SECONDS:
+                    return self._outcome(
+                        concluded=True,
+                        detail=(
+                            "the API sent Done! after its last labelled "
+                            "finals without closing the socket"
+                        ),
+                    )
+            elif answered_after_done and last_transcript_at is not None:
                 # ONE idle margin, for every turn. A shortened margin for
                 # acked turns was tried and re-opened the two-final tail
                 # drop: the ack is a trivial echo that can land ahead of
@@ -1099,7 +1189,9 @@ class VoxistSTTStream(RecognizeStream):
 
             done, _ = await asyncio.wait(
                 {recv_task},
-                timeout=min(self.DRAIN_POLL_INTERVAL_SECONDS, deadline - now),
+                timeout=max(
+                    0.0, min(self.DRAIN_POLL_INTERVAL_SECONDS, deadline - now)
+                ),
             )
             if done:
                 return None
@@ -2499,6 +2591,7 @@ class VoxistSTTStream(RecognizeStream):
                     # tasks share one event loop.
                     if self._done_sent:
                         self._engine_acked_done = True
+                        self._engine_acked_done_at = time.monotonic()
                         logger.debug(
                             f"Stream {self._session_id} engine acked Done"
                         )
@@ -2526,6 +2619,183 @@ class VoxistSTTStream(RecognizeStream):
         logger.debug(
             f"Stream {self._session_id} server closed the socket"
         )
+
+    @property
+    def _labels_on(self) -> bool:
+        """
+        The API said "on" to labels WITH the finals on this connection, and no
+        "off" since. Labels that follow a final are thrown away (LiveKit
+        cannot attach them), so they must not hold up the end of a session.
+        """
+        return (
+            self._diarize
+            and self._diarization_status == "on"
+            and self._diarize_with_finals
+        )
+
+    def _on_diarization(self, data: dict) -> None:
+        """
+        The API's answer about speaker labels: the whole state, kept as is.
+
+        Logged once per change, never with the diarize_session (it lets the
+        account resume the labelling session). A status the plugin does not
+        know counts as "off", as the contract asks.
+        """
+        if not self._diarize:
+            logger.debug(
+                f"Stream {self._session_id} ignoring a diarization message: "
+                "speaker labels were not asked for"
+            )
+            return
+        status = "on" if data.get("status") == "on" else "off"
+        reason = _reason_suffix(data.get("reason"))
+        previous = self._diarization_status
+        self._diarization_status = status
+        if status == "on":
+            session = data.get("diarize_session")
+            if isinstance(session, str) and session:
+                self._diarize_session = session
+            self._diarize_with_finals = (
+                data.get("diarize_delivery") == DIARIZE_DELIVERY
+            )
+            if data.get("restarted") is True:
+                logger.info(
+                    f"Stream {self._session_id} speaker numbers start again: "
+                    "the API lost the labelling state, so S1 from now on is "
+                    "not the S1 before"
+                )
+            if previous != "on":
+                if not self._diarize_with_finals:
+                    logger.warning(
+                        f"Stream {self._session_id} speaker labels on, but "
+                        "not delivered with the finals: transcripts will "
+                        "carry no speakers"
+                    )
+                else:
+                    logger.info(
+                        f"Stream {self._session_id} speaker labels on "
+                        f"(max_speakers={_count(data.get('max_speakers'))})"
+                        f"{reason}"
+                    )
+            if data.get("saturated") is True:
+                logger.info(
+                    f"Stream {self._session_id} speaker labels saturated: "
+                    "the model has used all the speakers it can tell apart, "
+                    "so there may be more people than labels"
+                )
+            return
+        if previous != "off":
+            field = data.get("field")
+            field_note = (
+                f" field={field}"
+                if isinstance(field, str) and 0 < len(field) <= 40 and field.isidentifier()
+                else ""
+            )
+            logger.warning(
+                f"Stream {self._session_id} speaker labels off{reason}"
+                f"{field_note}: transcripts go on without speakers"
+            )
+
+    def _note_labels_unanswered(self) -> None:
+        """
+        Warn once when the API never answered the request for labels.
+
+        The contract bounds the answer at 2.5 s; with none after
+        DIARIZE_LABEL_WAIT_SECONDS the API has no live labels (an older
+        deployment, or labels switched off there), and finals come without.
+        Checked on each transcript rather than by a timer: it only matters
+        once there is a transcript to label.
+        """
+        if (
+            not self._diarize
+            or self._diarization_status is not None
+            or self._diarize_asked_at is None
+            or self._diarize_unanswered_warned
+        ):
+            return
+        if time.monotonic() - self._diarize_asked_at < DIARIZE_LABEL_WAIT_SECONDS:
+            return
+        self._diarize_unanswered_warned = True
+        logger.warning(
+            f"Stream {self._session_id} the API did not answer the request "
+            f"for speaker labels within {DIARIZE_LABEL_WAIT_SECONDS}s: it has "
+            "no live labels, so transcripts come without speakers"
+        )
+
+    def _label_time_offset(self) -> float:
+        """
+        What turns a label time into the stream's time.
+
+        The API gives seconds of audio since THIS socket's engine began.
+        livekit's start_time_offset is the offset a provider's connection
+        times take, and livekit moves it itself when a retry opens a new
+        connection (by wall clock: 1.8.8 adds the time since the last
+        attempt, later releases anchor it on the first frame the attempt
+        reads), so it is all this needs. The engine's clock also counts the
+        silence a mid-session flush() puts on the wire (flush_silence_seconds
+        each), so after flushes label times run ahead of the caller's own
+        audio by that much.
+        """
+        offset = getattr(self, "start_time_offset", 0.0)
+        if not isinstance(offset, (int, float)) or isinstance(offset, bool):
+            return 0.0
+        return float(offset)
+
+    def _speaker_turns(self, data: dict) -> list[_SpeakerTurn] | None:
+        """
+        The speaker turns of a final, or None to emit it whole, unlabelled.
+
+        None when labels were not asked for, when the final has no
+        `utterances` (before "on", after "off", an API without labels), and
+        whenever the labels cannot be read: the transcript never depends on
+        its labels. A turn without `formatted_text` shows nothing - the
+        final's text has nothing for those words - but if that leaves no turn
+        at all, the whole final goes out unlabelled rather than be lost.
+        """
+        if not self._diarize:
+            return None
+        utterances = data.get("utterances")
+        if utterances is None:
+            return None
+        turns: list[_SpeakerTurn] = []
+        readable = isinstance(utterances, list)
+        for item in utterances if readable else ():
+            if not isinstance(item, dict):
+                readable = False
+                break
+            speaker = item.get("speaker")
+            shown = item.get("formatted_text")
+            if (speaker is not None and not isinstance(speaker, str)) or (
+                shown is not None and not isinstance(shown, str)
+            ):
+                readable = False
+                break
+            if shown is None or not shown.strip():
+                continue
+            start = _number(item.get("start"))
+            end = _number(item.get("end"))
+            if start is None or end is None or end < start:
+                # Times come as a pair or not at all: half of one would
+                # give an end before its start.
+                start = end = None
+            turns.append(
+                _SpeakerTurn(
+                    speaker=speaker or None,
+                    text=shown.strip(),
+                    start=start,
+                    end=end,
+                )
+            )
+        if not readable:
+            if not self._unreadable_labels_seen:
+                self._unreadable_labels_seen = True
+                logger.warning(
+                    f"Stream {self._session_id} a final carried speaker "
+                    "labels this plugin cannot read; it was given without "
+                    "speakers"
+                )
+            return None
+        return turns or None
 
     @staticmethod
     def _extract_confidence(data: dict) -> float:
@@ -2589,7 +2859,28 @@ class VoxistSTTStream(RecognizeStream):
                 f"accepted={_count(accepted)} rejected={_count(rejected)}{reason}"
             )
             return
+        if msg_type == "diarization":
+            self._on_diarization(data)
+            return
+        if msg_type == "speakers":
+            # Labels that FOLLOW a final. This plugin asks for them with the
+            # finals instead (LiveKit's speaker_id cannot be added to a final
+            # already emitted), so one is only seen from an API that did not
+            # honour the request; the final went out without speakers.
+            logger.debug(
+                f"Stream {self._session_id} ignoring a speakers message: "
+                "labels that follow a final cannot be attached to it"
+            )
+            return
+        if msg_type == "done":
+            # The API's JSON end of session, right behind the engine's
+            # "Done!" (which the receive loop already handled). Not a
+            # transcript and not unknown.
+            logger.debug(f"Stream {self._session_id} API sent done")
+            return
         is_transcript = msg_type in ("partial", "final")
+        if is_transcript:
+            self._note_labels_unanswered()
 
         # "text" is server-supplied: anything that is not a string (absent,
         # null, a number) counts as no text. Extracted before the accounting
@@ -2695,18 +2986,57 @@ class VoxistSTTStream(RecognizeStream):
 
                 self._final_received = True
                 self._final_received_this_attempt = True
-                event = SpeechEvent(
-                    type=SpeechEventType.FINAL_TRANSCRIPT,
-                    request_id=self._session_id,
-                    alternatives=[
+                confidence = self._extract_confidence(data)
+                turns = self._speaker_turns(data)
+                if turns is None:
+                    # No labels: the final exactly as before labels existed.
+                    alternatives = [
                         SpeechData(
                             language=self._speech_language,
                             text=text,
-                            confidence=self._extract_confidence(data),
+                            confidence=confidence,
                         )
-                    ],
-                )
-                self._event_ch.send_nowait(event)
+                    ]
+                    self._event_ch.send_nowait(
+                        SpeechEvent(
+                            type=SpeechEventType.FINAL_TRANSCRIPT,
+                            request_id=self._session_id,
+                            alternatives=alternatives,
+                        )
+                    )
+                else:
+                    # One event per speaker turn: SpeechData has one
+                    # speaker_id, and a final can hold several speakers.
+                    logger.debug(
+                        f"Stream {self._session_id} final in {len(turns)} "
+                        "speaker turn(s)"
+                    )
+                    offset = self._label_time_offset()
+                    for turn in turns:
+                        self._event_ch.send_nowait(
+                            SpeechEvent(
+                                type=SpeechEventType.FINAL_TRANSCRIPT,
+                                request_id=self._session_id,
+                                alternatives=[
+                                    SpeechData(
+                                        language=self._speech_language,
+                                        text=turn.text,
+                                        confidence=confidence,
+                                        speaker_id=turn.speaker,
+                                        start_time=(
+                                            turn.start + offset
+                                            if turn.start is not None
+                                            else 0.0
+                                        ),
+                                        end_time=(
+                                            turn.end + offset
+                                            if turn.end is not None
+                                            else 0.0
+                                        ),
+                                    )
+                                ],
+                            )
+                        )
                 # END_OF_SPEECH is NOT emitted here: the engine sends one
                 # final per segment during continuous speech. It is emitted
                 # when the session completes (see _run).

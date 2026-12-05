@@ -9,17 +9,6 @@ bump may change behaviour).
 
 ### Added
 
-- `VoxistSTT(diarize=False, max_speakers=None)`: speaker labels on live
-  transcripts, off by default (a session without them is unchanged). With
-  `diarize=True` the plugin asks the API for labels with the finals
-  (`diarize_delivery: "with_transcript"`) and gives each final as one
-  `FINAL_TRANSCRIPT` per speaker turn, with `speaker_id`, `start_time` and
-  `end_time`; it reads until the API's `Done!` so the last labels are not cut,
-  and a redial sends the `diarize_session` back to keep the speaker numbers. A
-  missing, refused or stopped answer leaves finals unlabelled, with one
-  warning. `max_speakers` is 1 to 8 (`ConfigurationError` otherwise).
-  `STTCapabilities.diarization` is set when it is on.
-
 - `VoxistSTT.flush_streams()`: ends the current segment on every live stream
   (`flush()` each one; a stream whose input ended is skipped, and one that fails
   otherwise is logged without stopping the others) and returns how many it

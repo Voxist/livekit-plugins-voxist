@@ -47,6 +47,8 @@ class AudioProcessor:
         chunk_duration_ms: int = 100,
         stride_overlap_ms: int = 20,
         target_sample_rate: int = 16000,
+        *,
+        preserve_short_frames: bool = False,
     ):
         """
         Initialize audio processor.
@@ -56,6 +58,8 @@ class AudioProcessor:
             chunk_duration_ms: Chunk size in milliseconds (default: 100)
             stride_overlap_ms: Overlap between chunks in milliseconds (default: 20)
             target_sample_rate: Output sample rate for Voxist (default: 16000)
+            preserve_short_frames: Accept aligned PCM16 down to one sample.
+                False retains the 160-byte minimum for untrusted producers.
 
         Raises:
             ValueError: If parameters are invalid
@@ -74,6 +78,9 @@ class AudioProcessor:
                 f"got {stride_overlap_ms}"
             )
 
+        if not isinstance(preserve_short_frames, bool):
+            raise TypeError("preserve_short_frames must be a boolean")
+        self._preserve_short_frames = preserve_short_frames
         self.sample_rate = sample_rate
         self.target_sample_rate = target_sample_rate
         self.chunk_duration_ms = chunk_duration_ms
@@ -164,6 +171,10 @@ class AudioProcessor:
         output_len = int(input_len / self.resample_ratio)
 
         if output_len == 0:
+            # At 44.1/48 kHz a one- or two-sample tail is shorter than one
+            # output period. Keep the sample at t=0 instead of sending empty PCM.
+            if self._preserve_short_frames and input_len:
+                return audio[:1]
             return np.array([], dtype=np.int16)
 
         # Simple decimation for clean integer ratios (like 3:1)
@@ -222,10 +233,11 @@ class AudioProcessor:
             )
 
         # Validate minimum frame size to prevent processing overhead from tiny frames
-        if len(frame_data) < MIN_FRAME_SIZE_BYTES:
+        minimum = 2 if self._preserve_short_frames else MIN_FRAME_SIZE_BYTES
+        if len(frame_data) < minimum:
             logger.warning(
                 f"Frame too small ({len(frame_data)} bytes), minimum is "
-                f"{MIN_FRAME_SIZE_BYTES} bytes. Skipping frame."
+                f"{minimum} bytes. Skipping frame."
             )
             return False
 

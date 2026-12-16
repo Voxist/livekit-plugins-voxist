@@ -95,6 +95,7 @@ stt = voxist.VoxistSTT(
     interim_results=True,
     chunk_duration_ms=100,       # Audio chunk size
     stride_overlap_ms=20,        # Chunk overlap for accuracy
+    preserve_short_frames=False,  # Opt in for trusted PCM16 producers
     connection_timeout=10.0,     # Bounds the token exchange and the dial
     punctuation_mode=None,       # "Dictated" keeps spoken punctuation (fr only, gateway V2 flag)
     ssl_context=None,            # For a private-CA deployment; verification is never disabled
@@ -102,6 +103,13 @@ stt = voxist.VoxistSTT(
     flush_silence_seconds=0.4,   # Silence a mid-session flush() puts on the wire (0.1-3.0 s, 100 ms steps)
 )
 ```
+
+When a trusted mono PCM16 source sends very short frames, set
+`preserve_short_frames=True` to keep fragments down to one sample, including
+the last frame before a flush. By default the processor skips frames smaller
+than 160 bytes (80 samples). Processing many tiny frames increases per-frame
+overhead. This option leaves the configured overlap unchanged. Set
+`stride_overlap_ms=0` separately to avoid repeating boundary samples.
 
 ### Finalizing at the end of speech
 

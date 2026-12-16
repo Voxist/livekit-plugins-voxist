@@ -638,6 +638,7 @@ class VoxistSTTStream(RecognizeStream):
             chunk_duration_ms=config["chunk_duration_ms"],
             stride_overlap_ms=config["stride_overlap_ms"],
             target_sample_rate=self.WIRE_SAMPLE_RATE,  # Voxist expects 16kHz
+            preserve_short_frames=config.get("preserve_short_frames", False),
         )
 
         logger.debug(
@@ -1951,7 +1952,7 @@ class VoxistSTTStream(RecognizeStream):
         start = 0
         while start < total:
             end = min(start + limit, total)
-            # The processor SILENTLY DISCARDS anything below
+            # By default the processor silently discards anything below
             # MIN_FRAME_SIZE_BYTES ("Frame too small ... Skipping frame"), so
             # a naive fixed-stride slice loses its tail whenever the remainder
             # lands in [2, MIN-1) - i.e. for any frame whose length mod the

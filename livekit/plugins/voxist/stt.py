@@ -193,6 +193,7 @@ class VoxistSTT(STT):
         heartbeat_interval: float = 30.0,
         chunk_duration_ms: int = 100,
         stride_overlap_ms: int = 20,
+        preserve_short_frames: bool = False,
         max_reconnect_attempts: int = 10,
         enable_metrics: bool = True,
         http_session: aiohttp.ClientSession | None = None,
@@ -226,6 +227,9 @@ class VoxistSTT(STT):
                 how a dead transport is detected during long silences.
             chunk_duration_ms: Audio chunk size in milliseconds
             stride_overlap_ms: Chunk overlap for boundary accuracy
+            preserve_short_frames: Accept PCM16 frames as short as one sample
+                from trusted producers. False keeps the 160-byte minimum.
+                Set stride_overlap_ms=0 separately to avoid repeated samples.
             max_reconnect_attempts: Accepted for backwards compatibility and
                 IGNORED. Retries are owned by livekit's own machinery
                 (conn_options.max_retry on stream()). Passing a non-default
@@ -356,6 +360,8 @@ class VoxistSTT(STT):
             )
 
         # Validate configuration
+        if not isinstance(preserve_short_frames, bool):
+            raise ConfigurationError("preserve_short_frames must be True or False")
         if sample_rate not in [8000, 16000, 44100, 48000]:
             logger.warning(
                 f"Unusual sample rate: {sample_rate}. "
@@ -405,6 +411,7 @@ class VoxistSTT(STT):
             "interim_results": interim_results,
             "chunk_duration_ms": chunk_duration_ms,
             "stride_overlap_ms": stride_overlap_ms,
+            "preserve_short_frames": preserve_short_frames,
             "flush_silence_seconds": float(flush_silence_seconds),
             "diarize": diarize,
             "max_speakers": max_speakers if diarize else None,

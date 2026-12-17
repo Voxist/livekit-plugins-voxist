@@ -48,7 +48,7 @@ class AudioProcessor:
         stride_overlap_ms: int = 20,
         target_sample_rate: int = 16000,
         *,
-        preserve_short_frames: bool = False,
+        preserve_short_frames: bool = True,
     ):
         """
         Initialize audio processor.
@@ -58,8 +58,8 @@ class AudioProcessor:
             chunk_duration_ms: Chunk size in milliseconds (default: 100)
             stride_overlap_ms: Overlap between chunks in milliseconds (default: 20)
             target_sample_rate: Output sample rate for Voxist (default: 16000)
-            preserve_short_frames: Accept aligned PCM16 down to one sample.
-                False retains the 160-byte minimum for untrusted producers.
+            preserve_short_frames: Accept aligned PCM16 down to one sample
+                (default). False restores the 160-byte minimum.
 
         Raises:
             ValueError: If parameters are invalid
@@ -110,10 +110,6 @@ class AudioProcessor:
         self._write_pos = 0  # Next position to write to
         self._read_pos = 0   # Position to read from for chunks
 
-        # Legacy buffer property for backward compatibility with tests
-        # This is a view into the ring buffer data
-        self._update_legacy_buffer()
-
         logger.debug(
             f"AudioProcessor initialized: "
             f"chunk={self.chunk_samples} samples ({chunk_duration_ms}ms), "
@@ -122,13 +118,16 @@ class AudioProcessor:
             f"ring_buffer={self._ring_buffer_size} samples"
         )
 
-    def _update_legacy_buffer(self) -> None:
-        """Update legacy buffer view for backward compatibility."""
-        available = self._available_samples()
-        if available > 0:
-            self.buffer = self._get_ring_data(available)
-        else:
-            self.buffer = np.array([], dtype=np.int16)
+    @property
+    def buffer(self) -> np.ndarray:
+        """Copy of the samples waiting for the next chunk (kept for backward compatibility).
+
+        Computed on access. It used to be refreshed after every frame, which
+        copied the whole pending buffer per call: with short frames accepted,
+        a producer sending 1-sample frames paid that copy 16,000 to 48,000
+        times a second.
+        """
+        return self._get_ring_data(self._available_samples())
 
     def _available_samples(self) -> int:
         """Return number of samples available for reading."""
@@ -430,9 +429,6 @@ class AudioProcessor:
             self._add_to_buffer(int16_audio[start : start + piece_size])
             chunks.extend(self._extract_available_chunks())
 
-        # Update legacy buffer for backward compatibility
-        self._update_legacy_buffer()
-
         if chunks:
             logger.debug(
                 f"Processed {num_samples} samples → "
@@ -471,9 +467,6 @@ class AudioProcessor:
             # Reset positions
             self._read_pos = self._write_pos
 
-            # Update legacy buffer
-            self._update_legacy_buffer()
-
             # Return Int16 directly - Voxist expects raw Int16 PCM bytes
             return [output]
 
@@ -487,7 +480,6 @@ class AudioProcessor:
         """
         self._write_pos = 0
         self._read_pos = 0
-        self._update_legacy_buffer()
         logger.debug("AudioProcessor buffer reset")
 
     @property

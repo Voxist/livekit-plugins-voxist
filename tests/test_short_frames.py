@@ -1,4 +1,4 @@
-"""Preserve valid sub-5 ms PCM16 frames only when explicitly enabled."""
+"""Preserve valid sub-5 ms PCM16 frames by default; False restores the 160-byte floor."""
 
 import asyncio
 from unittest.mock import patch
@@ -86,6 +86,6 @@ def test_stream_preserves_short_interior_and_final_frames(options, overlap):
     with patch.object(VoxistSTTStream, "_run", VoxistSTTStream._send_audio_task):
         asyncio.run(drive())
 
-    keep = options.get("preserve_short_frames", False)
+    keep = options.get("preserve_short_frames", True)
     pcm = b"".join(p for p in parts if keep or len(p) >= 160)
     assert sink.events == [pcm[:3200], pcm[3200 - 32 * overlap :], "Done"]

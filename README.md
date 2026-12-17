@@ -95,6 +95,7 @@ stt = voxist.VoxistSTT(
     interim_results=True,
     chunk_duration_ms=100,       # Audio chunk size
     stride_overlap_ms=20,        # Chunk overlap for accuracy
+    preserve_short_frames=True,  # Keep PCM16 frames under 160 bytes (False skips them)
     connection_timeout=10.0,     # Bounds the token exchange and the dial
     punctuation_mode=None,       # "Dictated" keeps spoken punctuation (fr only, gateway V2 flag)
     ssl_context=None,            # For a private-CA deployment; verification is never disabled
@@ -102,6 +103,14 @@ stt = voxist.VoxistSTT(
     flush_silence_seconds=0.4,   # Silence a mid-session flush() puts on the wire (0.1-3.0 s, 100 ms steps)
 )
 ```
+
+Frames are kept down to one sample (`preserve_short_frames=True`, the
+default), including a short last frame before a flush. Set it to `False` to
+restore the earlier behaviour of skipping frames smaller than 160 bytes
+(80 samples). Frames from livekit-agents' own resampler are larger than that;
+only a producer that pushes its own odd-sized frames is affected. This option
+leaves the configured overlap unchanged. Set `stride_overlap_ms=0` separately
+to avoid repeating boundary samples.
 
 ### Finalizing at the end of speech
 

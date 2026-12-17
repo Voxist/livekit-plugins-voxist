@@ -55,3 +55,7 @@ CLAUDE.md
 .playwright-mcp/
 examples/test_staging.py
 uv.lock
+
+# Agent runtime state (oh-my-claudecode, Claude Code)
+.omc/
+.claude/

@@ -585,17 +585,26 @@ class TestAudioSizeValidation:
         assert MIN_FRAME_SIZE_BYTES == 160
 
     def test_undersized_frame_skipped(self):
-        """Test that frames below MIN_FRAME_SIZE_BYTES are skipped."""
-        processor = AudioProcessor()
+        """With preserve_short_frames=False, frames below MIN_FRAME_SIZE_BYTES are skipped."""
+        processor = AudioProcessor(preserve_short_frames=False)
 
         # Create frame smaller than minimum (100 bytes < 160 bytes)
         small_frame = np.zeros(50, dtype=np.int16).tobytes()  # 100 bytes
         assert len(small_frame) == 100
         assert len(small_frame) < 160
 
-        # Should return empty list, not raise
+        # Should return empty list, not raise, and buffer nothing
         chunks = processor.process_audio_frame(small_frame)
         assert chunks == []
+        assert len(processor.buffer) == 0
+
+    def test_undersized_frame_kept_by_default(self):
+        """By default a frame below MIN_FRAME_SIZE_BYTES is buffered, not skipped."""
+        processor = AudioProcessor()
+        small_frame = np.zeros(50, dtype=np.int16).tobytes()  # 100 bytes
+
+        assert processor.process_audio_frame(small_frame) == []  # too short for a chunk
+        assert len(processor.buffer) == 50
 
     def test_empty_frame_skipped(self):
         """Test that empty frames are skipped."""

@@ -5,6 +5,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/) (pre-1.0: a minor
 bump may change behaviour).
 
+## [Unreleased]
+
+### Changed
+
+- `VoxistSTT(preserve_short_frames=True)`, the new default: mono PCM16 frames
+  down to one sample are sent instead of skipped, including a short last frame
+  before a flush. 0.12.0 and earlier skipped any frame under 160 bytes (80
+  samples) with a "Frame too small" warning. Frames from livekit-agents'
+  resampler are larger than that; only producers that push their own odd-sized
+  frames change. `preserve_short_frames=False` restores the 160-byte floor.
+- `AudioProcessor.buffer` is computed when read instead of copied after every
+  frame, so many tiny frames no longer each copy the pending audio.
+
 ## [0.12.0] - Unreleased
 
 ### Added

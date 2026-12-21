@@ -115,6 +115,14 @@ class FakeWS:
         self.fail_on_bytes = False  # scripted failure: audio sends reset
         self.hang_on_close = False  # scripted wedge: close() never returns
         self._response = None
+        self.close_code = None
+
+    async def receive(self):
+        """As aiohttp: messages, then CLOSED once the socket has ended."""
+        try:
+            return await self.__anext__()
+        except StopAsyncIteration:
+            return aiohttp.WSMessage(aiohttp.WSMsgType.CLOSED, None, None)
 
     def feed_json(self, obj):
         self.incoming.put_nowait(

@@ -17,6 +17,14 @@ import aiohttp
 from livekit.agents.stt import STT, STTCapabilities
 from livekit.agents.types import NOT_GIVEN, APIConnectOptions, NotGivenOr
 
+from .close_codes import (
+    FINAL_ERRORS,
+    close_of,
+    final_error,
+    is_close,
+    read_close,
+    retry_message,
+)
 from .connection import VoxistDialer
 from .exceptions import (
     AuthenticationError,
@@ -579,10 +587,11 @@ class VoxistSTT(STT):
 
         The distinction that matters ([2]):
 
-        - CREDENTIAL REJECTED (AuthenticationError): the gateway looked at
-          the key and said no. Re-probing cannot change that answer, and
-          hammering a rejected key is exactly how a key gets banned. Sticky
-          for the instance's lifetime - fix the key and build a new plugin.
+        - REFUSED (FINAL_ERRORS: the key, the account, its credit, or the
+          request itself): the gateway looked and said no. Re-probing cannot
+          change that answer, and hammering a rejected key is exactly how a
+          key gets banned. Sticky for the instance's lifetime - fix the cause
+          and build a new plugin.
         - TRANSIENT TRANSPORT FAILURE (everything else: our ConnectionError
           from a refused/reset dial, a TimeoutError, a proxy hiccup, an
           unexpected error): the deployment may well be reachable a moment
@@ -602,7 +611,7 @@ class VoxistSTT(STT):
         current: BaseException | None = exc
         while current is not None and id(current) not in seen:
             seen.add(id(current))
-            if isinstance(current, AuthenticationError):
+            if isinstance(current, FINAL_ERRORS):
                 return True
             current = current.__cause__
         return False
@@ -976,25 +985,23 @@ class VoxistSTT(STT):
             try:
                 await ws.send_str(json.dumps({"config": config}))
             except Exception as e:
-                # Defensive only: aiohttp sets close_code once the close frame
-                # has been READ, which a failed send_str does not do, so this
-                # is usually None here and the stream's receive path is what
-                # classifies a 1008. If the code is known, 1008 is the same
-                # permanent answer the readiness probe maps to
-                # AuthenticationError, not a retryable transport blip.
-                code = ws.close_code
+                # Usually the server closed first and said why; nobody reads
+                # this socket yet, so the close is still waiting on it.
+                code, reason = await read_close(
+                    ws, timeout=self.READINESS_APPLICATION_GRACE_SECONDS
+                )
                 with contextlib.suppress(Exception):
                     await ws.close()
-                if code == 1008:
-                    raise AuthenticationError(
-                        "The gateway closed the socket with 1008 before the "
-                        "config message (hotwords, speaker labels) could be "
-                        "sent: the credential or the account was refused at "
-                        "the application layer."
-                    ) from e
-                raise VoxistConnectionError(
+                error = final_error(code, reason)
+                if error is not None:
+                    raise error from e
+                failure = VoxistConnectionError(
                     f"Sending the config message failed: {e}"
-                ) from e
+                    if code is None
+                    else retry_message(code, reason)
+                )
+                failure.close_code, failure.close_reason = code, reason
+                raise failure from e
         return ws
 
     async def _initialize_pool(self) -> None:
@@ -1182,9 +1189,8 @@ class VoxistSTT(STT):
 
         Why this exists: aiohttp's ws_connect returns as soon as the 101
         arrives, so a gateway that upgrades and THEN refuses at the
-        application layer - close code 1008, the documented answer for an
-        invalid or expired app-level credential and for an exhausted wallet
-        balance (see InsufficientBalanceError) - satisfied the old probe
+        application layer - a revoked key, an account without credit, a
+        refused request (see close_codes.py) - satisfied the old probe
         completely. Readiness reported True, __aenter__ succeeded, and every
         real stream then died with "server closed the connection before end of
         input" after burning the whole retry budget. The handshake and the
@@ -1206,10 +1212,12 @@ class VoxistSTT(STT):
         application layer, not just the HTTP upgrade, is talking to us.
 
         Raises:
-            AuthenticationError: closed with 1008 - the credential or the
-                account was refused. Permanent by classification, so readiness
-                stays failed instead of re-probing a refused key.
-            ConnectionError: closed with any other code, or the socket errored.
+            AuthenticationError, InsufficientBalanceError, SessionRefusedError:
+                closed with a code that says the key, the account or the
+                request is refused. Permanent by classification, so readiness
+                stays failed instead of re-probing.
+            ConnectionError: closed for any other reason, a busy server and
+                the account's connection limit included, or the socket errored.
         """
         try:
             msg = await asyncio.wait_for(
@@ -1227,34 +1235,17 @@ class VoxistSTT(STT):
                 f"WebSocket upgrade: {msg.data!r}"
             )
 
-        if msg.type not in (
-            aiohttp.WSMsgType.CLOSE,
-            aiohttp.WSMsgType.CLOSING,
-            aiohttp.WSMsgType.CLOSED,
-        ):
+        if not is_close(msg):
             # A real frame: the application layer answered.
             return
 
-        code = msg.data if isinstance(msg.data, int) else ws.close_code
-        reason = msg.extra if isinstance(msg.extra, str) else ""
-        if code == 1008:
-            # 1008 is the gateway's application-layer refusal, and both of its
-            # documented meanings - a rejected/expired app credential and an
-            # exhausted balance - are answers no re-probe can change. Mapping
-            # it to AuthenticationError makes it permanent for this instance
-            # (see _failure_is_permanent), which is the same contract a
-            # rejected API key gets: fix the account, build a new plugin.
-            raise AuthenticationError(
-                "The gateway accepted the WebSocket upgrade and then closed "
-                f"it with 1008 ({reason!r}): the credential or the account "
-                "was refused at the application layer - an invalid or expired "
-                "app credential, or an exhausted wallet balance. Every stream "
-                "would fail the same way, and re-probing cannot change it."
-            )
+        code, reason = close_of(msg, ws)
+        error = final_error(code, reason)
+        if error is not None:
+            raise error
         raise VoxistConnectionError(
-            "The gateway closed the readiness probe immediately after the "
-            f"WebSocket upgrade (close code {code}, reason {reason!r}): the "
-            "handshake succeeded but the session did not."
+            "The readiness probe was closed right after connecting: "
+            f"{retry_message(code, reason)}"
         )
 
     @staticmethod

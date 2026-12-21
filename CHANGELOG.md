@@ -7,7 +7,29 @@ bump may change behaviour).
 
 ## [Unreleased]
 
+### Added
+
+- `SessionRefusedError` (package root): the API refused the request itself, for
+  example an unsupported language or sample rate. The message quotes the API's
+  text.
+
 ### Changed
+
+- The plugin now reads why the API closed a connection, says so in the error,
+  and retries only when that can help. Before, every close became "server closed
+  the connection before end of input" and was retried.
+  - Not retried, one non-recoverable error: key revoked (4401), medical
+    transcription not allowed (4403) and account suspended or closed (4423)
+    raise `AuthenticationError`; no credit left (4402) raises
+    `InsufficientBalanceError`, which was exported but never raised; a refused
+    request (1008 with a text) raises `SessionRefusedError`.
+  - Retried after a pause: too many connections within a minute (1008 without a
+    text; 5, 15, then 40 s) and a busy server (1013; 1, 3, then 8 s, or the wait
+    the API asks for, up to 60 s). `conn_options.max_retry` still limits the
+    number of attempts, and the last error now gives the API's reason.
+  - Retried when there is audio again: closed after a long time without audio
+    (4008).
+  - Retried as before: every other close.
 
 - `VoxistSTT(preserve_short_frames=True)`, the new default: mono PCM16 frames
   down to one sample are sent instead of skipped, including a short last frame
@@ -17,6 +39,13 @@ bump may change behaviour).
   frames change. `preserve_short_frames=False` restores the 160-byte floor.
 - `AudioProcessor.buffer` is computed when read instead of copied after every
   frame, so many tiny frames no longer each copy the pending audio.
+
+### Fixed
+
+- `wait_for_initialization()` and `async with` no longer report a temporary
+  refusal (1008 without a text) as a rejected key, which kept the plugin not
+  ready for good. A revoked key, an account without credit and a suspended
+  account are now permanent there instead of being checked again.
 
 ## [0.12.0] - Unreleased
 

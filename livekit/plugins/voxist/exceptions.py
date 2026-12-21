@@ -1,5 +1,7 @@
 """Custom exceptions for Voxist STT plugin."""
 
+from __future__ import annotations
+
 
 class VoxistError(Exception):
     """Base exception for all Voxist plugin errors."""
@@ -8,12 +10,15 @@ class VoxistError(Exception):
 
 class AuthenticationError(VoxistError):
     """
-    Raised when API key authentication fails.
+    Raised when the API key or the account is refused.
 
     This typically indicates:
     - Invalid API key format
-    - Expired or revoked API key
-    - API key lacks transcription permissions
+    - Expired or revoked API key (WebSocket close code 4401)
+    - Account not allowed to use medical transcription (4403)
+    - Account suspended or closed (4423)
+
+    Never retried: the message says which one it is.
 
     Resolution:
     - Verify VOXIST_API_KEY environment variable
@@ -25,13 +30,27 @@ class AuthenticationError(VoxistError):
 
 class InsufficientBalanceError(VoxistError):
     """
-    Raised when wallet balance is too low for transcription.
+    Raised when the account has no credit left or reached its credit limit.
 
-    WebSocket close code: 1008
+    WebSocket close code: 4402. Never retried.
 
     Resolution:
     - Add credits to Voxist wallet
     - Check current balance in dashboard
+    """
+    pass
+
+
+class SessionRefusedError(VoxistError):
+    """
+    Raised when the API refuses the request itself, and says why.
+
+    WebSocket close code: 1008 with a text, which the message quotes: an
+    unsupported language or sample rate, for example. Never retried, because
+    the same request would be refused again.
+
+    Resolution:
+    - Correct what the message names
     """
     pass
 
@@ -51,7 +70,10 @@ class ConnectionError(VoxistError):
     - Verify base_url is correct
     - Check server status
     """
-    pass
+
+    # What the server's close frame said, when one was read.
+    close_code: int | None = None
+    close_reason: str | None = None
 
 
 class ConnectionPoolExhaustedError(ConnectionError):

@@ -71,6 +71,16 @@ from .audio_processor import (
     MIN_FRAME_SIZE_BYTES,
     AudioProcessor,
 )
+from .close_codes import (
+    IDLE,
+    close_of,
+    describe_close,
+    final_error,
+    is_busy,
+    is_close,
+    redial_pause,
+    retry_message,
+)
 from .exceptions import ConnectionError as VoxistConnectionError
 from .exceptions import TranscriptLostError
 from .log import logger
@@ -443,6 +453,9 @@ class VoxistSTTStream(RecognizeStream):
     # polite close on the clean path is bounded by this.
     CLOSE_TIMEOUT_SECONDS = 1.0
 
+    # How often _wait_to_redial looks at the input while it holds a dial.
+    REDIAL_POLL_SECONDS = 0.05
+
     def __init__(
         self,
         *,
@@ -613,6 +626,13 @@ class VoxistSTTStream(RecognizeStream):
         self._dropped_frames = 0
         self._last_drop_log: float | None = None
 
+        # The server's close: (code, text) of the current attempt, and what it
+        # means for the next dial (see close_codes.py and _wait_to_redial).
+        self._server_close: tuple[int | None, str | None] | None = None
+        self._busy_in_a_row = 0
+        self._redial_at = 0.0
+        self._redial_needs_audio = False
+
         # Speaker labels (asr-all docs/contracts/speaker-labels/live-ws.md).
         # Off unless VoxistSTT(diarize=True); while off, none of this state is
         # read and the session is exactly what it was before labels existed.
@@ -674,9 +694,10 @@ class VoxistSTTStream(RecognizeStream):
                 one error event (recoverable=False) and terminates the
                 stream immediately instead of burning max_retry no-op
                 attempts while telling the caller "recoverable" each time.
-            AuthenticationError: The key was rejected even with a fresh
-                token. Deliberately NOT an APIError: retrying cannot fix a
-                revoked key, so it propagates immediately as the true cause.
+            AuthenticationError, InsufficientBalanceError, SessionRefusedError:
+                The key, the account, its credit or the request was refused.
+                Deliberately NOT APIErrors: retrying cannot fix them, so they
+                propagate immediately as the true cause.
         """
         if self._session_complete:
             # A previous attempt already finished the exchange; a late error
@@ -729,9 +750,23 @@ class VoxistSTTStream(RecognizeStream):
         self._diarize_with_finals = False
         self._diarize_asked_at = None
         self._diarize_unanswered_warned = False
+        self._server_close = None
 
         try:
+            await self._wait_to_redial()
             await self._run_attempt()
+        except (TranscriptLostError, APIConnectionError) as failure:
+            # A close after "Done" is judged by the gate. When the gate calls
+            # it a failure and the close was a refusal, the refusal is the
+            # cause to report. Before "Done", _closed_by_server did that.
+            refusal = (
+                final_error(*self._server_close)
+                if self._done_sent and self._server_close
+                else None
+            )
+            if refusal is None:
+                raise
+            raise refusal from failure
         finally:
             # Structural backstop for END_OF_SPEECH. The gate emits it on
             # every verdict it renders, but an attempt can also end by
@@ -743,6 +778,60 @@ class VoxistSTTStream(RecognizeStream):
             # would hold that turn open forever. Idempotent, so the gate
             # having already emitted it costs nothing.
             self._terminate_speaking()
+
+    def _input_exhausted(self) -> bool:
+        """The input ended and nothing but sentinels is left in it."""
+        return (
+            self._input_ch.closed
+            and self._probe_pending_input_only_sentinels() is True
+        )
+
+    async def _wait_to_redial(self) -> None:
+        """
+        Hold the next dial for as long as the last close asked for.
+
+        Audio stays queued meanwhile (bounded by the backlog cap in the send
+        loop). An input that ends with nothing left to send ends the wait.
+        """
+        while not self._input_exhausted():
+            pause = self._redial_at - time.monotonic()
+            # "is True": when the queue cannot be inspected, dial (see the
+            # tri-state note in _run_attempt).
+            if pause <= 0 and not (
+                self._redial_needs_audio
+                and self._probe_pending_input_only_sentinels() is True
+            ):
+                break
+            await asyncio.sleep(self.REDIAL_POLL_SECONDS)
+        self._redial_needs_audio = False
+
+    def _closed_by_server(self, code: int | None, reason: str | None) -> Exception:
+        """
+        The exception for a server that closed before the input ended, and
+        the conditions for the next dial.
+        """
+        error = final_error(code, reason)
+        if error is not None:
+            return error
+
+        message = retry_message(code, reason)
+        if not is_busy(code, reason):
+            self._busy_in_a_row = 0
+            self._redial_needs_audio = code == IDLE
+            return APIConnectionError(message)
+
+        if self._final_received_this_attempt or self._interim_received_this_attempt:
+            self._busy_in_a_row = 0
+        self._busy_in_a_row += 1
+        self._redial_at = time.monotonic() + redial_pause(
+            code, reason, self._busy_in_a_row
+        )
+        # Counted here as well: livekit-agents 1.8.8 starts its count again
+        # after an attempt longer than the connect timeout, and the pause is
+        # part of the attempt, so it would dial a busy server forever.
+        return APIConnectionError(
+            message, retryable=self._busy_in_a_row <= self._conn_options.max_retry
+        )
 
     async def _run_attempt(self) -> None:
         """
@@ -778,10 +867,7 @@ class VoxistSTTStream(RecognizeStream):
         # Dialing instead costs one socket (and possibly a zero-duration
         # billing event); it cannot lose audio and cannot invent an outcome,
         # because whatever happens on that socket is judged by the gate.
-        input_exhausted = (
-            self._input_ch.closed
-            and self._probe_pending_input_only_sentinels() is True
-        )
+        input_exhausted = self._input_exhausted()
 
         if input_exhausted and not self._audio_consumed:
             # No audio carrying signal ever entered this session (end_input()
@@ -839,6 +925,8 @@ class VoxistSTTStream(RecognizeStream):
             else:
                 ws = await self._voxist_stt._dial(self._language)
         except VoxistConnectionError as e:
+            if e.close_code is not None:
+                raise self._closed_by_server(e.close_code, e.close_reason) from e
             raise APIConnectionError(str(e)) from e
 
         self._ws = ws
@@ -874,6 +962,16 @@ class VoxistSTTStream(RecognizeStream):
             if send_task in done:
                 exc = send_task.exception()
                 if exc is not None:
+                    # A send fails because the server closed first, more often
+                    # than not. The close says why, so give it a moment to be
+                    # read. A close frame only: our own abort of a stalled
+                    # connection ends the receive loop too, without one.
+                    if isinstance(exc, APIConnectionError) and not self._done_sent:
+                        await asyncio.wait(
+                            {recv_task}, timeout=self.CLOSE_TIMEOUT_SECONDS
+                        )
+                        if self._server_close and self._server_close[1] is not None:
+                            raise self._closed_by_server(*self._server_close) from exc
                     raise exc
 
                 # Input delivered and "Done" written. The trailing finals are
@@ -907,8 +1005,8 @@ class VoxistSTTStream(RecognizeStream):
                     # flowing: an interruption, not a completion. Before this
                     # was classified explicitly, a mid-call close truncated
                     # the transcript silently and reported success.
-                    raise APIConnectionError(
-                        "server closed the connection before end of input"
+                    raise self._closed_by_server(
+                        *(self._server_close or (None, None))
                     )
 
             # The socket closed after "Done": one of the two acceptable
@@ -924,7 +1022,8 @@ class VoxistSTTStream(RecognizeStream):
                     concluded=True,
                     detail=(
                         "the server closed the socket after Done without "
-                        "sending a transcript"
+                        "sending a transcript "
+                        f"({describe_close(*(self._server_close or (None, None)))})"
                     ),
                 )
             )
@@ -2563,7 +2662,13 @@ class VoxistSTTStream(RecognizeStream):
         post-Done drain in _run.
         """
         assert self._ws is not None
-        async for msg in self._ws:
+        while True:
+            # receive(), not "async for": iterating hides the close message,
+            # the only place where the server's text can be read.
+            msg = await self._ws.receive()
+            if is_close(msg):
+                self._server_close = close_of(msg, self._ws)
+                break
             # NOTE: the stall budget is deliberately NOT reset here. Arriving
             # frames are classified first, and only an engine transcript
             # counts as progress - see _note_engine_progress.
@@ -2619,7 +2724,8 @@ class VoxistSTTStream(RecognizeStream):
                 raise APIConnectionError("WebSocket connection error occurred")
 
         logger.debug(
-            f"Stream {self._session_id} server closed the socket"
+            f"Stream {self._session_id} server closed the socket "
+            f"({describe_close(*self._server_close)})"
         )
 
     @property

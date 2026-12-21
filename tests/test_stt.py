@@ -1807,15 +1807,14 @@ class TestReadinessSurfaceIsOnePredicate:
     @pytest.mark.asyncio
     async def test_an_upgrade_then_1008_close_is_not_reachability(self):
         """[F2] aiohttp's ws_connect returns on the 101, so a gateway that
-        accepts the upgrade and THEN closes with 1008 - its documented answer
-        for a refused app-level credential and for an exhausted balance -
-        satisfied a probe that only checked the handshake. Readiness reported
+        accepts the upgrade and THEN closes with 1008 - its answer to a request
+        it refuses - satisfied a probe that only checked the handshake. Readiness reported
         True and __aenter__ succeeded, then every real stream died with
         "server closed the connection before end of input" after burning the
         whole retry budget.
         """
         from livekit.plugins.voxist import InitializationError
-        from livekit.plugins.voxist.exceptions import AuthenticationError
+        from livekit.plugins.voxist.exceptions import SessionRefusedError
 
         from .fixtures.mock_server import MockVoxistServer
 
@@ -1837,8 +1836,11 @@ class TestReadinessSurfaceIsOnePredicate:
             )
             assert stt.is_ready is False
             assert isinstance(
-                stt.initialization_error, AuthenticationError
+                stt.initialization_error, SessionRefusedError
             ), f"got {stt.initialization_error!r}"
+            assert "Application layer refused the session" in str(
+                stt.initialization_error
+            )
 
             with pytest.raises(InitializationError):
                 await stt.__aenter__()
@@ -2480,13 +2482,17 @@ class TestHotwordsPassThrough:
 
 class TestHotwordsEdgeCases:
     @pytest.mark.asyncio
-    async def test_1008_during_the_send_is_an_authentication_error(self):
+    async def test_a_refused_key_during_the_send_is_an_authentication_error(self):
+        import aiohttp
+
         from livekit.plugins.voxist.exceptions import AuthenticationError
 
         stt = VoxistSTT(api_key="k", hotwords=["Acme"])
         ws = AsyncMock()
         ws.send_str.side_effect = ConnectionResetError("closed")
-        ws.close_code = 1008
+        ws.receive.return_value = aiohttp.WSMessage(
+            aiohttp.WSMsgType.CLOSE, 1008, "Invalid API key"
+        )
         dialer = AsyncMock()
         dialer.dial.return_value = ws
         stt._ensure_dialer = AsyncMock(return_value=dialer)

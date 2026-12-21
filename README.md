@@ -196,6 +196,11 @@ session = agents.AgentSession(stt=..., llm=..., tts=tts)
 - **Recovery:** retries are LiveKit's, governed by `conn_options.max_retry` and
   `retry_interval` on `stream()`; a session whose audio was consumed with no
   transcript raises `TranscriptLostError` rather than faking success
+- **Refusals:** a revoked key or a suspended account (`AuthenticationError`), no
+  credit left (`InsufficientBalanceError`) and a request the API refuses
+  (`SessionRefusedError`) end the stream at once with the reason. A busy server
+  or too many connections within a minute are retried after a pause of up to a
+  minute
 - **Memory:** < 50MB per agent instance
 - **CPU:** < 10% for audio processing
 

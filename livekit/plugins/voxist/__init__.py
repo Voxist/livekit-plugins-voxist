@@ -33,6 +33,7 @@ from .exceptions import (
     InitializationError,
     InsufficientBalanceError,
     LanguageNotSupportedError,
+    SessionRefusedError,
     TranscriptLostError,
     VoxistError,
 )
@@ -48,6 +49,7 @@ __all__ = [
     "VoxistError",
     "AuthenticationError",
     "InsufficientBalanceError",
+    "SessionRefusedError",
     "ConnectionError",
     "TranscriptLostError",
     # Deprecated, never raised; exported so existing user code still imports.

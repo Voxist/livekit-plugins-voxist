@@ -18,6 +18,18 @@ bump may change behaviour).
 - `AudioProcessor.buffer` is computed when read instead of copied after every
   frame, so many tiny frames no longer each copy the pending audio.
 
+### Security
+
+- What the caller said no longer reaches this plugin's logs. The first 100
+  characters of each final were written at INFO, and the start of interims and
+  of frames the plugin could not read at DEBUG; a transcript can hold a phone
+  number or an e-mail address. These lines now give a length or a type only.
+  0.12.0 and earlier are affected (0.9.0 also wrote the start of every server
+  message at INFO). Until you upgrade, set the `livekit.plugins.voxist` logger
+  to WARNING **after** importing the plugin: the import resets its level.
+  livekit-agents has its own logger, `livekit.agents`, which still writes full
+  transcripts at DEBUG.
+
 ## [0.12.0] - Unreleased
 
 ### Added

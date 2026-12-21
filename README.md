@@ -114,25 +114,65 @@ to avoid repeating boundary samples.
 
 ### Finalizing at the end of speech
 
-livekit-agents never calls `flush()` on the STT stream, so the engine sends its
-final only once enough real trailing silence has streamed in: about 1.2 s after
-the speech on the 32-L streaming models. When your own VAD sees the end of
-speech, `stt.flush_streams()` ends the segment on every live stream at once:
-each one sends `flush_silence_seconds` of silence, which the engine decodes as
-fast as it arrives, so the final comes about that much sooner. Size it to the
-engine (about 1.2-1.3 s for a final right away); the injected audio is billed.
-The silence goes out in 100 ms chunks, rounded to the nearest whole chunk (half
-to even: 1.25 s sends 1.2 s). Call `flush_streams()` from the event loop the
-streams run on.
+livekit-agents does not call `flush()` on this plugin's streams by itself, so the
+engine sends its final only once enough real trailing silence has streamed in:
+about 1.2 s after the speech on the 32-L streaming models. When your own VAD sees
+the end of speech, `stt.flush_streams()` ends the segment on every live stream at
+once: each one sends `flush_silence_seconds` of silence, which the engine decodes
+as fast as it arrives, so the final comes about that much sooner.
+
+**Set the agent's delay with it.** Use `min_delay: 0.8`. LiveKit's own default is
+0.3 s with its audio turn detector (used unless you choose another
+`turn_detection`) and 0.5 s otherwise. With an early final, 0.3 s can end the turn
+in the middle of a phone number or a date said with a short pause.
 
 ```python
-stt = voxist.VoxistSTT(language="fr", flush_silence_seconds=1.3)
+stt = voxist.VoxistSTT(
+    language="fr",
+    flush_silence_seconds=1.3,  # 2.0 with language="fr-medical"
+)
+session = AgentSession(
+    stt=stt,
+    # vad=..., llm=..., tts=...
+    turn_handling={
+        "endpointing": {"min_delay": 0.8},
+        "interruption": {"min_words": 1},
+    },
+)
 
 @session.on("user_state_changed")
 def _on_user_state(ev):
     if ev.old_state == "speaking" and ev.new_state == "listening":
         stt.flush_streams()
 ```
+
+- **How much silence:** about 1.3 s for a final right away, 2.0 s for the medical
+  model (`fr-medical`). It goes out in 100 ms chunks, rounded to the nearest whole
+  chunk (half to even: 1.25 s sends 1.2 s), and the injected audio is billed.
+- **Pauses:** a caller who stops briefly inside a sentence can get two finals for
+  it, sometimes with the word next to the stop written twice. LiveKit joins them
+  into one turn as long as the caller goes on within the delay. A pause of about 1
+  s inside a number usually still ends the turn; a longer `min_delay` keeps more
+  of them whole, and every reply starts later.
+- **A final with only a full stop:** silence can produce a final that is just
+  `"."`. With `min_words: 1`, LiveKit does not let it interrupt a reply the agent
+  is preparing or speaking; the `"."` is then put in front of the caller's next
+  turn. The cost: the caller's voice alone no longer stops the agent, only a first
+  transcribed word does, so keep `interim_results=True`. When the agent is silent,
+  the `"."` still becomes a user turn. To give it no reply, raise `StopResponse`
+  from your agent (not with `punctuation_mode="Dictated"`, where the caller can
+  dictate a full stop):
+
+  ```python
+  from livekit.agents import Agent, StopResponse
+
+  class MyAgent(Agent):
+      async def on_user_turn_completed(self, turn_ctx, new_message):
+          if not any(c.isalnum() for c in new_message.text_content or ""):
+              raise StopResponse()
+  ```
+
+Call `flush_streams()` from the event loop the streams run on.
 
 ## Text-to-Speech (`VoxistTTS`)
 

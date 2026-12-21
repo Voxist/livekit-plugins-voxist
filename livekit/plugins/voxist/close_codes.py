@@ -61,7 +61,7 @@ def _readable(text: str) -> str:
         wait_ms = body.get("retryAfterMs")
     except (ValueError, KeyError):
         return text
-    if isinstance(wait_ms, (int, float)) and wait_ms > 0:
+    if isinstance(wait_ms, (int, float)) and 0 < wait_ms < math.inf:
         return f"{message}; retry in {math.ceil(wait_ms / 1000)} s"
     return message
 

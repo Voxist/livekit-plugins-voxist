@@ -27,11 +27,12 @@ bump may change behaviour).
   - Retried after a pause: too many connections within a minute (1008 without a
     text; 5, 15, then 40 s) and a busy server (1013; 1, 3, then 8 s, or the wait
     the API asks for, up to 60 s; each spread by up to a quarter).
-    `conn_options.max_retry` still limits the number of attempts. When every
+    `conn_options.max_retry` still limits the attempts in a row. When every
     attempt met a busy server, the last error gives the API's reason.
   - With LiveKit's `FallbackAdapter`, that pause also comes before the switch to
     the next provider, and what is said meanwhile does not reach it. Set
-    `FallbackAdapter(max_retry_per_stt=0)` to switch at once.
+    `FallbackAdapter(max_retry_per_stt=0)` to switch at once; every other
+    interruption then switches too, instead of being retried here first.
   - Retried when there is audio again: closed after a long time without audio
     (4008).
   - Retried as before: every other close.

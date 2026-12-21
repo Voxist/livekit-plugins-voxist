@@ -203,7 +203,8 @@ session = agents.AgentSession(stt=..., llm=..., tts=tts)
   second to about a minute
 - **With LiveKit's `FallbackAdapter`:** set `max_retry_per_stt=0`. The adapter
   otherwise retries Voxist once, after that pause, before it switches to the
-  next provider, and what is said meanwhile does not reach that provider
+  next provider, and what is said meanwhile does not reach that provider. With
+  0, any other interruption switches at once too
 - **Memory:** < 50MB per agent instance
 - **CPU:** < 10% for audio processing
 

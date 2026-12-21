@@ -504,6 +504,37 @@ class TestLiveSession:
         await run_session(server.stt(), max_retry=3, end_after=1.5, timeout=0.3)
         assert busy_counts == [1, 1]
 
+    async def test_a_slow_refused_dial_does_not_end_the_row(self, server, busy_counts):
+        """Only a connection that existed can have worked."""
+        stt = server.stt()
+
+        async def slow_refusal(*args, **kwargs):
+            await asyncio.sleep(0.3)
+            error = VoxistConnectionError("busy")
+            error.close_code, error.close_reason = 1013, ""
+            raise error
+
+        stt._dial = slow_refusal
+        await run_session(stt, max_retry=2, end_after=1.5, timeout=0.1)
+        assert busy_counts == [1, 2, 3]
+
+    async def test_streams_refused_together_do_not_return_together(self, server):
+        stt = server.stt()
+        stream = stt.stream()
+        try:
+            pauses = []
+            for _ in range(40):
+                stream._busy_in_a_row = 0
+                now = time.monotonic()
+                stream._closed_by_server(1008, "")
+                pauses.append(stream._redial_at - now)
+            assert min(pauses) >= 5.0
+            assert max(pauses) < 6.3
+            assert max(pauses) - min(pauses) > 0.2
+        finally:
+            await stream.aclose()
+            await stt.aclose()
+
     async def test_after_4008_later_closes_do_not_wait_for_audio(
         self, server, short_pauses
     ):
@@ -636,6 +667,9 @@ class TestPauses:
         code, text = close_codes.close_of(frame, None)
         assert text == "Server at capacity, please retry in a few seconds; retry in 3 s"
         assert close_codes.redial_pause(code, text, 1) == 3
+        endless = '{"message":"Server at capacity","retryAfterMs":1e999}'
+        frame = aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 1013, endless)
+        assert close_codes.close_of(frame, None) == (1013, "Server at capacity")
         for broken in ("{not json", '{"error": "no message"}'):
             frame = aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 1013, broken)
             assert close_codes.close_of(frame, None) == (1013, broken)

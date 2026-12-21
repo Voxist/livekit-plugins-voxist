@@ -5,7 +5,10 @@ from __future__ import annotations
 
 class VoxistError(Exception):
     """Base exception for all Voxist plugin errors."""
-    pass
+
+    # What the server's close frame said, when one is behind the error.
+    close_code: int | None = None
+    close_reason: str | None = None
 
 
 class AuthenticationError(VoxistError):
@@ -47,7 +50,8 @@ class SessionRefusedError(VoxistError):
 
     WebSocket close code: 1008 with a text, which the message quotes: an
     unsupported language or sample rate, for example. Never retried, because
-    the same request would be refused again.
+    the same request would be refused again. (A 1008 for a temporary limit
+    does not raise this; it is retried.)
 
     Resolution:
     - Correct what the message names
@@ -70,10 +74,7 @@ class ConnectionError(VoxistError):
     - Verify base_url is correct
     - Check server status
     """
-
-    # What the server's close frame said, when one was read.
-    close_code: int | None = None
-    close_reason: str | None = None
+    pass
 
 
 class ConnectionPoolExhaustedError(ConnectionError):

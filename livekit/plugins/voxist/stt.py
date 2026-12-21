@@ -19,6 +19,7 @@ from livekit.agents.types import NOT_GIVEN, APIConnectOptions, NotGivenOr
 
 from .close_codes import (
     FINAL_ERRORS,
+    can_be_lifted,
     close_of,
     final_error,
     is_close,
@@ -587,11 +588,14 @@ class VoxistSTT(STT):
 
         The distinction that matters ([2]):
 
-        - REFUSED (FINAL_ERRORS: the key, the account, its credit, or the
+        - REFUSED (FINAL_ERRORS: the key, medical transcription, or the
           request itself): the gateway looked and said no. Re-probing cannot
           change that answer, and hammering a rejected key is exactly how a
           key gets banned. Sticky for the instance's lifetime - fix the cause
           and build a new plugin.
+        - REFUSED FOR NOW (can_be_lifted: no credit left, account suspended):
+          topping up changes the answer without a new key, so it may be asked
+          again after the cooldown.
         - TRANSIENT TRANSPORT FAILURE (everything else: our ConnectionError
           from a refused/reset dial, a TimeoutError, a proxy hiccup, an
           unexpected error): the deployment may well be reachable a moment
@@ -612,7 +616,7 @@ class VoxistSTT(STT):
         while current is not None and id(current) not in seen:
             seen.add(id(current))
             if isinstance(current, FINAL_ERRORS):
-                return True
+                return not can_be_lifted(current)
             current = current.__cause__
         return False
 
@@ -1214,8 +1218,8 @@ class VoxistSTT(STT):
         Raises:
             AuthenticationError, InsufficientBalanceError, SessionRefusedError:
                 closed with a code that says the key, the account or the
-                request is refused. Permanent by classification, so readiness
-                stays failed instead of re-probing.
+                request is refused. Whether readiness may look again is
+                decided by _failure_is_permanent.
             ConnectionError: closed for any other reason, a busy server and
                 the account's connection limit included, or the socket errored.
         """

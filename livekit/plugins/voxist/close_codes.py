@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import math
 import re
 from typing import Any
 
@@ -23,7 +25,7 @@ IDLE = 4008
 POLICY = 1008
 TRY_LATER = 1013
 
-# Refusals that no retry and no re-probe can change.
+# Refusals that no retry can change.
 FINAL_ERRORS = (AuthenticationError, InsufficientBalanceError, SessionRefusedError)
 
 # Seconds to wait before dialing again after the 1st, 2nd, ... busy answer in a
@@ -48,6 +50,22 @@ def is_close(msg: aiohttp.WSMessage) -> bool:
     return msg.type in _CLOSE_TYPES
 
 
+def _readable(text: str) -> str:
+    """The text on one line; the message and the wait of a JSON text."""
+    text = " ".join(text.split())
+    if not text.startswith("{"):
+        return text
+    try:
+        body = json.loads(text)
+        message = str(body["message"])
+        wait_ms = body.get("retryAfterMs")
+    except (ValueError, KeyError):
+        return text
+    if isinstance(wait_ms, (int, float)) and wait_ms > 0:
+        return f"{message}; retry in {math.ceil(wait_ms / 1000)} s"
+    return message
+
+
 def close_of(msg: aiohttp.WSMessage, ws: Any) -> tuple[int | None, str | None]:
     """
     The code and text of a close message.
@@ -57,7 +75,7 @@ def close_of(msg: aiohttp.WSMessage, ws: Any) -> tuple[int | None, str | None]:
     """
     if msg.type == aiohttp.WSMsgType.CLOSE and isinstance(msg.data, int):
         # aiohttp reports a frame without a code as 0.
-        return msg.data or None, " ".join(str(msg.extra or "").split())
+        return msg.data or None, _readable(str(msg.extra or ""))
     code = getattr(ws, "close_code", None)
     return (code if isinstance(code, int) else None), None
 
@@ -66,13 +84,21 @@ async def read_close(ws: Any, timeout: float) -> tuple[int | None, str | None]:
     """
     The close behind a send that failed: it is waiting, unread, on the socket.
 
-    For a socket nobody else reads. Never raises for a dead socket.
+    For a socket nobody else reads. Never raises for a dead socket. Frames
+    sent before the close are skipped, a few at most.
     """
+
+    async def skip_to_close() -> tuple[int | None, str | None]:
+        for _ in range(10):
+            msg = await ws.receive()
+            if is_close(msg):
+                return close_of(msg, ws)
+        return None, None
+
     try:
-        msg = await asyncio.wait_for(ws.receive(), timeout=timeout)
+        return await asyncio.wait_for(skip_to_close(), timeout=timeout)
     except (asyncio.TimeoutError, aiohttp.ClientError, OSError, RuntimeError):
         return None, None
-    return close_of(msg, ws) if is_close(msg) else (None, None)
 
 
 def describe_close(code: int | None, reason: str | None) -> str:
@@ -92,6 +118,24 @@ def final_error(code: int | None, reason: str | None) -> VoxistError | None:
             could not be read. Only 1008 needs the text: it stands for a
             refused request, except without one (see redial_pause).
     """
+    error = _refusal(code, reason)
+    if error is not None:
+        error.close_code, error.close_reason = code, reason
+    return error
+
+
+def can_be_lifted(error: BaseException) -> bool:
+    """
+    Whether a refusal can end while the program runs: credit is added, or the
+    account is opened again. A session still ends on it; the start check may
+    look again.
+    """
+    return isinstance(error, InsufficientBalanceError) or (
+        isinstance(error, VoxistError) and error.close_code == ACCOUNT_SUSPENDED
+    )
+
+
+def _refusal(code: int | None, reason: str | None) -> VoxistError | None:
     seen = describe_close(code, reason)
     if code == KEY_REFUSED:
         return AuthenticationError(
@@ -143,6 +187,11 @@ def retry_message(code: int | None, reason: str | None) -> str:
             f"audio ({seen}); a new one is opened when there is audio again"
         )
     return f"server closed the connection before end of input ({seen})"
+
+
+def why_closed(code: int | None, reason: str | None) -> str:
+    """The close, for a sentence that already says the connection was closed."""
+    return retry_message(code, reason) if is_busy(code, reason) else describe_close(code, reason)
 
 
 def is_busy(code: int | None, reason: str | None) -> bool:

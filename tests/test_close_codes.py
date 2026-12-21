@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 from aiohttp import web
 from livekit.agents import APIConnectionError
+from livekit.agents.stt import FallbackAdapter
 from livekit.agents.types import APIConnectOptions
 
 from livekit import rtc
@@ -23,7 +24,10 @@ from livekit.plugins.voxist import (
     VoxistSTT,
     close_codes,
 )
+from livekit.plugins.voxist import stream as stream_module
 from livekit.plugins.voxist.exceptions import ConnectionError as VoxistConnectionError
+from livekit.plugins.voxist.exceptions import TranscriptLostError
+from livekit.plugins.voxist.stream import VoxistSTTStream
 
 pytestmark = pytest.mark.no_auto_mock_token
 
@@ -43,6 +47,14 @@ FINAL = [
     (1008, "Invalid API key", AuthenticationError, "Invalid API key"),
     (1008, "Insufficient balance", InsufficientBalanceError, "Insufficient balance"),
 ]
+
+# A top-up or a reopened account changes these without a new key.
+LIFTABLE = [row for row in FINAL if row[0] in (4402, 4423) or "balance" in row[1]]
+SETTLED = [row for row in FINAL if row not in LIFTABLE]
+AT_CAPACITY = (
+    '{"error":"server_overloaded","message":"Server at capacity, please retry '
+    'in a few seconds","retryAfterMs":3000}'
+)
 
 # code, text, words the message must contain
 RETRIED = [
@@ -67,6 +79,8 @@ class StandInServer:
     def __init__(self):
         self.closes: list[tuple[int, str]] = []
         self.when = "audio"  # or "connect", "done"
+        self.before_close: list[dict] = []  # frames sent just before a close
+        self.hold = 0.0  # seconds between the trigger and the close
         self.dialed_at: list[float] = []
         self.audio_after_dial: list[int] = []
 
@@ -97,6 +111,12 @@ class StandInServer:
         close = self.closes[n] if n < len(self.closes) else None
 
         async def do_close():
+            for frame in self.before_close:
+                await ws.send_json(frame)
+            await asyncio.sleep(self.hold)
+            if close[0] is None:  # the connection dies without a close frame
+                request.transport.abort()
+                return ws
             await ws.close(code=close[0], message=close[1].encode())
             return ws
 
@@ -136,12 +156,35 @@ def tone(ms=100):
     return rtc.AudioFrame(pcm.tobytes(), 16000, 1, n)
 
 
-async def run_session(stt, *, max_retry=2, end_after=0.6):
+@pytest.fixture
+def busy_counts(monkeypatch):
+    """What each busy close was counted as; the pauses themselves are short."""
+    counts = []
+
+    def record(code, reason, busy_in_a_row):
+        if not close_codes.is_busy(code, reason):
+            return 0.0
+        counts.append(busy_in_a_row)
+        return 0.02
+
+    monkeypatch.setattr(stream_module, "redial_pause", record)
+    return counts
+
+
+def fail_to_send(cause):
+    async def failing_send(self):
+        await asyncio.sleep(0.1)
+        raise APIConnectionError("WebSocket send failed: test") from cause
+
+    return failing_send
+
+
+async def run_session(stt, *, max_retry=2, end_after=0.6, timeout=5):
     """Speak, end the input, and return (final texts, exception, error events)."""
     errors = []
     stt.on("error", errors.append)
     stream = stt.stream(
-        conn_options=APIConnectOptions(max_retry=max_retry, retry_interval=0.05, timeout=5)
+        conn_options=APIConnectOptions(max_retry=max_retry, retry_interval=0.05, timeout=timeout)
     )
 
     async def speak():
@@ -312,20 +355,16 @@ class TestLiveSession:
     ):
         """The send task can notice the dead socket before the receive task
         has read why it died."""
-        from livekit.plugins.voxist.stream import VoxistSTTStream
-
         original = VoxistSTTStream._recv_results_task
 
         async def late_reader(self):
             await asyncio.sleep(0.3)
             await original(self)
 
-        async def failing_send(self):
-            await asyncio.sleep(0.1)
-            raise APIConnectionError("WebSocket send failed: closing transport")
-
         monkeypatch.setattr(VoxistSTTStream, "_recv_results_task", late_reader)
-        monkeypatch.setattr(VoxistSTTStream, "_send_audio_task", failing_send)
+        monkeypatch.setattr(
+            VoxistSTTStream, "_send_audio_task", fail_to_send(ConnectionResetError())
+        )
         server.when = "connect"
         server.closes = [(4401, "API key revoked")]
         _, failure, _ = await run_session(server.stt())
@@ -374,8 +413,174 @@ class TestLiveSession:
         assert server.dialed_at[1] - server.dialed_at[0] >= 0.5
 
 
+    async def test_a_dead_connection_is_not_reported_as_a_close(
+        self, server, monkeypatch
+    ):
+        monkeypatch.setattr(
+            VoxistSTTStream, "_send_audio_task", fail_to_send(ConnectionResetError())
+        )
+        server.when = "connect"
+        server.hold = 0.2  # after the send has failed
+        server.closes = [(None, "")]
+        _, failure, _ = await run_session(server.stt(), max_retry=0)
+        assert "WebSocket send failed" in str(failure)
+
+    async def test_an_old_close_is_not_reported_for_the_next_connection(
+        self, server, monkeypatch, short_pauses
+    ):
+        original = VoxistSTTStream._send_audio_task
+        attempts = []
+
+        async def second_send_fails(self):
+            attempts.append(1)
+            if len(attempts) == 1:
+                return await original(self)
+            await fail_to_send(ConnectionResetError())(self)
+
+        monkeypatch.setattr(VoxistSTTStream, "_send_audio_task", second_send_fails)
+        monkeypatch.setattr(VoxistSTTStream, "CLOSE_TIMEOUT_SECONDS", 0.1)
+        server.closes = [(1013, "Client not reading")]
+        _, _, errors = await run_session(server.stt(), max_retry=1)
+        assert "Client not reading" in str(errors[0].error)
+        assert "Client not reading" not in str(errors[1].error)
+        assert "WebSocket send failed" in str(errors[1].error)
+
+    async def test_a_stalled_connection_is_not_waited_on(self, server, monkeypatch):
+        monkeypatch.setattr(VoxistSTTStream, "CLOSE_TIMEOUT_SECONDS", 3.0)
+        monkeypatch.setattr(VoxistSTTStream, "_send_audio_task", fail_to_send(None))
+        started = time.monotonic()
+        _, failure, _ = await run_session(server.stt(), max_retry=0)
+        assert "WebSocket send failed" in str(failure)
+        assert time.monotonic() - started < 2.0
+
+    @pytest.mark.parametrize("code,text", [(4008, "idle timeout"), (1008, "")])
+    async def test_ending_the_input_ends_the_wait(self, server, code, text):
+        """The pauses are the real ones here: seconds, or without limit."""
+        server.closes = [(code, text)]
+        stt = server.stt()
+        stream = stt.stream(
+            conn_options=APIConnectOptions(max_retry=2, retry_interval=0.05, timeout=5)
+        )
+        try:
+            stream.push_frame(tone())
+            await asyncio.sleep(0.5)
+            stream.end_input()
+            with pytest.raises(TranscriptLostError, match=f"close code {code}"):
+                await asyncio.wait_for(stream.__anext__(), timeout=1.0)
+            assert len(server.dialed_at) == 1
+        finally:
+            await stream.aclose()
+            await stt.aclose()
+
+    async def test_audio_said_during_the_pause_is_sent_after_it(
+        self, server, monkeypatch
+    ):
+        monkeypatch.setattr(close_codes, "BUSY_PAUSES", (1.0,))
+        server.closes = [(1013, "")]
+        # the input ends well inside the pause
+        texts, failure, _ = await run_session(server.stt(), end_after=0.5)
+        assert (texts, failure) == (["hello"], None)
+        assert server.audio_after_dial[1] > server.audio_after_dial[0]
+
+    async def test_busy_answers_in_a_row_are_counted(self, server, busy_counts):
+        server.closes = [(1013, "")] * 3
+        await run_session(server.stt(), max_retry=3, end_after=1.0)
+        assert busy_counts == [1, 2, 3]
+
+    async def test_another_close_ends_the_row(self, server, busy_counts):
+        server.closes = [(1013, ""), (1011, "ASR engine connection lost"), (1013, "")]
+        await run_session(server.stt(), max_retry=3, end_after=1.0)
+        assert busy_counts == [1, 1]
+
+    async def test_a_transcript_ends_the_row(self, server, busy_counts):
+        server.before_close = [{"type": "final", "text": "bonjour", "segment": 0}]
+        server.closes = [(1013, "")] * 2
+        await run_session(server.stt(), max_retry=3, end_after=1.0)
+        assert busy_counts == [1, 1]
+
+    async def test_a_long_silent_connection_ends_the_row(self, server, busy_counts):
+        server.hold = 0.4
+        server.closes = [(1013, "")] * 2
+        await run_session(server.stt(), max_retry=3, end_after=1.5, timeout=0.3)
+        assert busy_counts == [1, 1]
+
+    async def test_after_4008_later_closes_do_not_wait_for_audio(
+        self, server, short_pauses
+    ):
+        server.closes = [(4008, "idle timeout"), (1013, "")]
+        stt = server.stt()
+        stream = stt.stream(
+            conn_options=APIConnectOptions(max_retry=3, retry_interval=0.05, timeout=5)
+        )
+        try:
+            stream.push_frame(tone())
+            await asyncio.sleep(0.4)
+            stream.push_frame(tone())
+            await asyncio.sleep(0.6)
+            assert len(server.dialed_at) == 3
+        finally:
+            await stream.aclose()
+            await stt.aclose()
+
+    async def test_the_connection_limit_after_done_is_named(self, server):
+        server.when = "done"
+        server.closes = [(1008, "")]
+        _, failure, _ = await run_session(server.stt(), end_after=0.2)
+        assert "too many connections" in str(failure)
+
+    async def test_a_frame_before_the_close_does_not_hide_it(
+        self, server, monkeypatch
+    ):
+        import aiohttp
+
+        async def failing_send(self, *args, **kwargs):
+            raise ConnectionResetError("Cannot write to closing transport")
+
+        monkeypatch.setattr(aiohttp.ClientWebSocketResponse, "send_str", failing_send)
+        server.when = "connect"
+        server.before_close = [{"type": "redirect"}]
+        server.closes = [(4401, "API key revoked")]
+        _, failure, _ = await run_session(server.stt(hotwords=["Acme"]))
+        assert type(failure) is AuthenticationError, repr(failure)
+
+    async def test_the_documented_fallback_setting_switches_at_once(self, server):
+        async with StandInServer() as second:
+            server.closes = [(1013, SESSION_CAP)] * 5
+            first_stt, second_stt = server.stt(), second.stt()
+            adapter = FallbackAdapter([first_stt, second_stt], max_retry_per_stt=0)
+            stream = adapter.stream()
+            try:
+                for _ in range(20):
+                    stream.push_frame(tone())
+                    await asyncio.sleep(0.05)
+                assert second.dialed_at[0] - server.dialed_at[0] < 0.7
+            finally:
+                await stream.aclose()
+                await adapter.aclose()
+                await first_stt.aclose()
+                await second_stt.aclose()
+
+
 class TestStartCheck:
-    @pytest.mark.parametrize("code,text,kind,words", FINAL, ids=ids(FINAL))
+    @pytest.mark.parametrize("code,text,kind,words", LIFTABLE, ids=ids(LIFTABLE))
+    async def test_a_refusal_that_can_be_lifted_is_checked_again(
+        self, server, monkeypatch, code, text, kind, words
+    ):
+        monkeypatch.setattr(VoxistSTT, "READINESS_RETRY_COOLDOWN_SECONDS", 0.1)
+        server.when = "connect"
+        server.closes = [(code, text)]
+        stt = server.stt()
+        try:
+            assert await stt.wait_for_initialization(timeout=5) is False
+            assert type(stt.initialization_error) is kind
+            assert words in str(stt.initialization_error)
+
+            await asyncio.sleep(0.2)
+            assert await stt.wait_for_initialization(timeout=5) is True
+        finally:
+            await stt.aclose()
+
+    @pytest.mark.parametrize("code,text,kind,words", SETTLED, ids=ids(SETTLED))
     async def test_a_refusal_is_settled(
         self, server, monkeypatch, code, text, kind, words
     ):
@@ -423,6 +628,21 @@ class TestPauses:
     def test_the_wait_the_server_asks_for_is_used(self):
         assert close_codes.redial_pause(1013, SESSION_CAP, 1) == 30
         assert close_codes.redial_pause(1013, "retry in 9000 s", 1) == 60
+
+    def test_a_json_text_is_made_readable(self):
+        import aiohttp
+
+        frame = aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 1013, AT_CAPACITY)
+        code, text = close_codes.close_of(frame, None)
+        assert text == "Server at capacity, please retry in a few seconds; retry in 3 s"
+        assert close_codes.redial_pause(code, text, 1) == 3
+        for broken in ("{not json", '{"error": "no message"}'):
+            frame = aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 1013, broken)
+            assert close_codes.close_of(frame, None) == (1013, broken)
+
+    def test_the_error_carries_the_close(self):
+        error = close_codes.final_error(4402, "credit_limit_reached")
+        assert (error.close_code, error.close_reason) == (4402, "credit_limit_reached")
 
     def test_an_unread_text_is_not_taken_for_no_text(self):
         """1008 without a text means the connection limit. A text the plugin

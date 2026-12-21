@@ -199,8 +199,11 @@ session = agents.AgentSession(stt=..., llm=..., tts=tts)
 - **Refusals:** a revoked key or a suspended account (`AuthenticationError`), no
   credit left (`InsufficientBalanceError`) and a request the API refuses
   (`SessionRefusedError`) end the stream at once with the reason. A busy server
-  or too many connections within a minute are retried after a pause of up to a
-  minute
+  or too many connections within a minute are retried after a pause, from one
+  second to about a minute
+- **With LiveKit's `FallbackAdapter`:** set `max_retry_per_stt=0`. The adapter
+  otherwise retries Voxist once, after that pause, before it switches to the
+  next provider, and what is said meanwhile does not reach that provider
 - **Memory:** < 50MB per agent instance
 - **CPU:** < 10% for audio processing
 

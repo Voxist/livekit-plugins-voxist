@@ -44,6 +44,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import random
 import time
 from collections import deque
 from collections.abc import Awaitable, Iterator
@@ -80,6 +81,7 @@ from .close_codes import (
     is_close,
     redial_pause,
     retry_message,
+    why_closed,
 )
 from .exceptions import ConnectionError as VoxistConnectionError
 from .exceptions import TranscriptLostError
@@ -630,6 +632,7 @@ class VoxistSTTStream(RecognizeStream):
         # means for the next dial (see close_codes.py and _wait_to_redial).
         self._server_close: tuple[int | None, str | None] | None = None
         self._busy_in_a_row = 0
+        self._last_close = ""
         self._redial_at = 0.0
         self._redial_needs_audio = False
 
@@ -815,22 +818,46 @@ class VoxistSTTStream(RecognizeStream):
             return error
 
         message = retry_message(code, reason)
+        self._last_close = why_closed(code, reason)
         if not is_busy(code, reason):
             self._busy_in_a_row = 0
             self._redial_needs_audio = code == IDLE
             return APIConnectionError(message)
 
-        if self._final_received_this_attempt or self._interim_received_this_attempt:
-            self._busy_in_a_row = 0
-        self._busy_in_a_row += 1
+        # A connection that worked ends the row. Its age counts from the dial,
+        # not from the pause before it; without a socket there was none.
+        worked = (
+            self._final_received_this_attempt
+            or self._interim_received_this_attempt
+            or (
+                self._ws is not None
+                and time.monotonic() - self._attempt_started_at
+                > self._conn_options.timeout
+            )
+        )
+        self._busy_in_a_row = 1 if worked else self._busy_in_a_row + 1
+        # Spread out, so that streams refused together do not return together.
         self._redial_at = time.monotonic() + redial_pause(
             code, reason, self._busy_in_a_row
-        )
+        ) * random.uniform(1.0, 1.25)
         # Counted here as well: livekit-agents 1.8.8 starts its count again
         # after an attempt longer than the connect timeout, and the pause is
         # part of the attempt, so it would dial a busy server forever.
         return APIConnectionError(
             message, retryable=self._busy_in_a_row <= self._conn_options.max_retry
+        )
+
+    @staticmethod
+    def _send_hit_a_closed_socket(
+        exc: BaseException, ws: aiohttp.ClientWebSocketResponse
+    ) -> bool:
+        """Whether a send task failed on a dead socket, not on a silent one."""
+        cause = exc.__cause__
+        return isinstance(exc, APIConnectionError) and (
+            ws.closed
+            # TimeoutError is an OSError since Python 3.11
+            or isinstance(cause, (aiohttp.ClientError, OSError))
+            and not isinstance(cause, asyncio.TimeoutError)
         )
 
     async def _run_attempt(self) -> None:
@@ -910,6 +937,11 @@ class VoxistSTTStream(RecognizeStream):
                         "the session's audio was consumed by an attempt that "
                         "failed before delivering it, and streamed audio "
                         "cannot be replayed"
+                        + (
+                            f" (last close: {self._last_close})"
+                            if self._last_close
+                            else ""
+                        )
                     ),
                 )
             )
@@ -962,11 +994,11 @@ class VoxistSTTStream(RecognizeStream):
             if send_task in done:
                 exc = send_task.exception()
                 if exc is not None:
-                    # A send fails because the server closed first, more often
-                    # than not. The close says why, so give it a moment to be
-                    # read. A close frame only: our own abort of a stalled
-                    # connection ends the receive loop too, without one.
-                    if isinstance(exc, APIConnectionError) and not self._done_sent:
+                    # A write to a closed socket fails because the server
+                    # closed first. The close says why, so give it a moment to
+                    # be read, but not on a stalled connection: nothing is
+                    # coming there.
+                    if self._send_hit_a_closed_socket(exc, ws):
                         await asyncio.wait(
                             {recv_task}, timeout=self.CLOSE_TIMEOUT_SECONDS
                         )
@@ -1023,7 +1055,7 @@ class VoxistSTTStream(RecognizeStream):
                     detail=(
                         "the server closed the socket after Done without "
                         "sending a transcript "
-                        f"({describe_close(*(self._server_close or (None, None)))})"
+                        f"({why_closed(*(self._server_close or (None, None)))})"
                     ),
                 )
             )

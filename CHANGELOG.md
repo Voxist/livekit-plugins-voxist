@@ -5,7 +5,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/) (pre-1.0: a minor
 bump may change behaviour).
 
-## [Unreleased]
+## [0.13.0]
 
 ### Security
 
@@ -62,7 +62,6 @@ bump may change behaviour).
   - Retried when there is audio again: closed after a long time without audio
     (4008).
   - Retried as before: every other close.
-
 - `VoxistSTT(preserve_short_frames=True)`, the new default: mono PCM16 frames
   down to one sample are sent instead of skipped, including a short last frame
   before a flush. 0.12.0 and earlier skipped any frame under 160 bytes (80
@@ -82,12 +81,9 @@ bump may change behaviour).
   when it does not send `Done!`, or when its last result has no text.
 - A stream ends as soon as the API says it is done, also when the connection
   stays open.
-- Speaker labels: `start_time` and `end_time` are now times in your audio. They
-  ran ahead by the 20 ms each audio chunk repeats, a quarter of the elapsed time
-  with the default settings, and by the silence `flush()` adds.
-- On Python 3.10 and 3.11, a stream could stop for good, or not close, when its
-  connection failed at the moment a piece of audio had just been sent. It now
-  reports the error and connects again.
+- On Python 3.10 and 3.11, a stream could stop for good when its connection
+  failed at the moment a piece of audio had just been sent, and closing a stream
+  could wait for good. It now reports the error and connects again, and closes.
 - Interruptions far apart no longer add up until the stream gives up: a
   connection that outlived the connect timeout and still gets answers from the
   engine starts the count again, also while nobody speaks.
@@ -107,7 +103,7 @@ bump may change behaviour).
   ready for good. A revoked key is now permanent there instead of being checked
   again; an account without credit or suspended can be checked again.
 
-## [0.12.0] - Unreleased
+## [0.12.0] - 2026-11-02
 
 ### Added
 
@@ -364,6 +360,7 @@ Last release of the pooled-connection architecture.
 
 First PyPI release.
 
+[0.13.0]: https://github.com/voxist/livekit-plugins-voxist/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/voxist/livekit-plugins-voxist/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/voxist/livekit-plugins-voxist/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/voxist/livekit-plugins-voxist/compare/v0.10.0...v0.11.0

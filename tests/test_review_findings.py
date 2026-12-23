@@ -12,12 +12,13 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
-from aiohttp import web
+from aiohttp import ClientSession, ClientWebSocketResponse, web
 from livekit.agents.stt import SpeechEventType
 from livekit.agents.types import APIConnectOptions
 
 from livekit import rtc
 from livekit.plugins.voxist import ConfigurationError, VoxistSTT
+from livekit.plugins.voxist._wait import wait_for
 from livekit.plugins.voxist.connection import VoxistDialer
 from livekit.plugins.voxist.exceptions import TranscriptLostError
 from livekit.plugins.voxist.stream import VoxistSTTStream
@@ -475,24 +476,63 @@ class TestRetryCount:
             assert server.dials == 2
 
 
-class TestStop:
-    async def test_a_task_that_loses_one_cancellation_is_still_stopped(self):
-        """What asyncio.wait_for does before Python 3.12 as its send completes."""
-        lost = []
+class TestClosing:
+    """Told to stop at the very moment something completes (Python < 3.12)."""
 
-        async def sending():
-            while True:
-                try:
-                    await asyncio.sleep(30)
-                except asyncio.CancelledError:
-                    if lost:
-                        raise
-                    lost.append(1)
+    @staticmethod
+    def cancel_as_it_completes(monkeypatch, cls, method, victim):
+        real = getattr(cls, method)
 
-        task = asyncio.create_task(sending())
-        await asyncio.sleep(0)
-        await asyncio.wait_for(VoxistSTTStream._stop(task), 2)
-        assert lost and task.cancelled()
+        async def wrapped(self, *args, **kwargs):
+            result = await real(self, *args, **kwargs)
+            if victim:
+                asyncio.get_running_loop().call_soon(victim.pop().cancel)
+            return result
+
+        monkeypatch.setattr(cls, method, wrapped)
+
+    @pytest.mark.parametrize("moment", ["dial", "send", "close"])
+    async def test_a_stream_ends_and_leaves_no_connection(self, monkeypatch, moment):
+        cls, method = {
+            "dial": (ClientSession, "_ws_connect"),
+            "send": (ClientWebSocketResponse, "send_bytes"),
+            "close": (ClientWebSocketResponse, "close"),
+        }[moment]
+        victim = []
+        self.cancel_as_it_completes(monkeypatch, cls, method, victim)
+
+        async def handler(s, n):
+            await s.until_audio()
+            if moment == "close":
+                await s.ws.send_json({"type": "error", "message": "gone"})
+            await s.stay_open()
+
+        async with Server(handler) as server:
+            stt = server.stt()
+            stream = stt.stream(conn_options=APIConnectOptions(retry_interval=0.01))
+            victim.append(stream._task)
+            stream.push_frame(tone())
+            done, _ = await asyncio.wait({stream._task}, timeout=3)
+            assert done, "still running"
+            assert stream._task.cancelled()
+            await stream.aclose()
+            await wait_until(lambda: server.open == 0)
+            await stt.aclose()
+
+    async def test_a_time_limit_still_limits(self):
+        cancelled = []
+
+        async def slow():
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cancelled.append(1)
+                raise
+
+        with pytest.raises(asyncio.TimeoutError):
+            await wait_for(slow(), 0.05)
+        assert cancelled
+        assert await wait_for(asyncio.sleep(0, "x"), None) == "x"
 
 
 class TestSettings:
@@ -762,8 +802,6 @@ class TestStartUp:
             await stt.aclose()
 
     async def test_a_dial_cancelled_midway_closes_its_connection(self, monkeypatch):
-        from aiohttp import ClientWebSocketResponse
-
         sending = asyncio.Event()
 
         async def stuck(self, *args, **kwargs):
@@ -782,8 +820,6 @@ class TestStartUp:
             await stt.aclose()
 
     async def test_so_does_one_cancelled_while_it_reads_why(self, monkeypatch):
-        from aiohttp import ClientWebSocketResponse
-
         async def fails(self, *args, **kwargs):
             raise ConnectionResetError("test")
 

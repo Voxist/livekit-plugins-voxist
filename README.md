@@ -77,13 +77,10 @@ if __name__ == "__main__":
 ### Environment Variables
 
 ```bash
-# Required
 export VOXIST_API_KEY="voxist_..."
-
-# Optional
-export VOXIST_BASE_URL="wss://api-asr.voxist.com/ws"
-export VOXIST_LANGUAGE="fr"
 ```
+
+The language and the endpoint are set in code, with `language` and `base_url`.
 
 ### Advanced Configuration
 

@@ -17,6 +17,7 @@ import aiohttp
 from livekit.agents.stt import STT, STTCapabilities
 from livekit.agents.types import NOT_GIVEN, APIConnectOptions, NotGivenOr
 
+from ._wait import wait_for
 from .close_codes import (
     FINAL_ERRORS,
     can_be_lifted,
@@ -1166,7 +1167,7 @@ class VoxistSTT(STT):
             language = self._config["language"]
             assert isinstance(language, str)  # validated in __init__
             try:
-                ws = await asyncio.wait_for(
+                ws = await wait_for(
                     dialer.dial(language, 16000), timeout=timeout
                 )
             except asyncio.CancelledError:
@@ -1241,7 +1242,7 @@ class VoxistSTT(STT):
                 the account's connection limit included, or the socket errored.
         """
         try:
-            msg = await asyncio.wait_for(
+            msg = await wait_for(
                 ws.receive(),
                 timeout=self.READINESS_APPLICATION_GRACE_SECONDS,
             )
@@ -1306,7 +1307,7 @@ class VoxistSTT(STT):
         while closing must not turn a proven deployment into a failed one.
         """
         try:
-            await asyncio.wait_for(
+            await wait_for(
                 ws.close(), timeout=self.READINESS_CLOSE_TIMEOUT_SECONDS
             )
         except asyncio.CancelledError:
@@ -1705,7 +1706,7 @@ class VoxistSTT(STT):
         ):
             # Wait for background task
             try:
-                await asyncio.wait_for(
+                await wait_for(
                     asyncio.shield(self._init_task),
                     timeout=timeout
                 )

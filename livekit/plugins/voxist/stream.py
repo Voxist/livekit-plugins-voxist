@@ -67,6 +67,7 @@ from livekit.agents.stt import (
 
 from livekit import rtc  # type: ignore[attr-defined]
 
+from ._wait import wait_for
 from .audio_clock import AudioClock
 from .audio_processor import (
     MAX_FRAME_SIZE_BYTES,
@@ -1115,13 +1116,14 @@ class VoxistSTTStream(RecognizeStream):
 
         finally:
             try:
-                # _stop never awaits the children directly, so an
+                # cancel_and_wait (livekit's own helper) never awaits the
+                # children directly - it waits on done-callbacks - so an
                 # OUTER cancellation delivered while we sit here propagates
                 # out of _run as it must. The previous pattern,
                 # `with suppress(CancelledError): await task`, swallowed the
                 # outer task's own cancellation whenever aclose() cancelled
                 # _main_task while this finally was awaiting a child.
-                await self._stop(send_task, recv_task)
+                await utils.aio.cancel_and_wait(send_task, recv_task)
             finally:
                 # Retrieve every completed task's exception. When send and
                 # recv both fail in the same FIRST_COMPLETED wake, only one
@@ -1151,7 +1153,7 @@ class VoxistSTTStream(RecognizeStream):
                         if transport is not None:
                             transport.abort()
                     try:
-                        await asyncio.wait_for(
+                        await wait_for(
                             ws.close(), timeout=self.CLOSE_TIMEOUT_SECONDS
                         )
                     except asyncio.CancelledError:
@@ -1161,21 +1163,6 @@ class VoxistSTTStream(RecognizeStream):
                         if transport is not None:
                             transport.abort()
                 self._ws = None
-
-    @staticmethod
-    async def _stop(*tasks: asyncio.Task) -> None:
-        """
-        Cancel until they have ended.
-
-        Once is not enough before Python 3.12: asyncio.wait_for drops a
-        cancellation that arrives as its send completes. The send loop then
-        went on to wait for audio, and the stream with it, neither reporting
-        the failure nor dialing again.
-        """
-        while pending := [task for task in tasks if not task.done()]:
-            for task in pending:
-                task.cancel()
-            await asyncio.wait(pending, timeout=0.1)
 
     async def _await_engine_finalization(
         self, recv_task: asyncio.Task
@@ -2619,7 +2606,7 @@ class VoxistSTTStream(RecognizeStream):
             APIConnectionError: If the send stalls past SEND_TIMEOUT_SECONDS.
         """
         try:
-            await asyncio.wait_for(coro, timeout=self.SEND_TIMEOUT_SECONDS)
+            await wait_for(coro, timeout=self.SEND_TIMEOUT_SECONDS)
         # TimeoutError MUST be handled before OSError: on Python 3.11+
         # asyncio.TimeoutError is builtins.TimeoutError, an OSError subclass,
         # so the ordering decides which branch a stall takes.

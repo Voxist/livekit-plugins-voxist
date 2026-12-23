@@ -75,6 +75,8 @@ from livekit.agents import (
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
 from livekit.agents.utils import shortuuid
 
+from ._wait import wait_for
+
 logger = logging.getLogger("livekit.plugins.voxist")
 
 #: voxist-tts's fixed WebSocket output rate.
@@ -297,7 +299,7 @@ class VoxistTTS(tts.TTS):
             deadline = time.monotonic() + quiet_s
             while (left := deadline - time.monotonic()) > 0:
                 try:
-                    msg = await asyncio.wait_for(ws.receive(), left)
+                    msg = await wait_for(ws.receive(), left)
                 except asyncio.TimeoutError:
                     return
                 if msg.type == aiohttp.WSMsgType.TEXT:
@@ -341,7 +343,7 @@ class VoxistTTS(tts.TTS):
         opts = self._opts
         retryable = not final
         try:
-            ws = await asyncio.wait_for(
+            ws = await wait_for(
                 self._get_session().ws_connect(
                     opts.url,
                     headers=opts.headers,

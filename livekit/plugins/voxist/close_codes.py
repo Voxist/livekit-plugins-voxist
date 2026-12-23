@@ -10,6 +10,7 @@ from typing import Any
 
 import aiohttp
 
+from ._wait import wait_for
 from .exceptions import (
     AuthenticationError,
     InsufficientBalanceError,
@@ -96,7 +97,7 @@ async def read_close(ws: Any, timeout: float) -> tuple[int | None, str | None]:
         return None, None
 
     try:
-        return await asyncio.wait_for(skip_to_close(), timeout=timeout)
+        return await wait_for(skip_to_close(), timeout=timeout)
     except (asyncio.TimeoutError, aiohttp.ClientError, OSError, RuntimeError):
         return None, None
 

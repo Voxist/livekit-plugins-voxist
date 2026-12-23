@@ -12,9 +12,21 @@ bump may change behaviour).
 - `SessionRefusedError` (package root): the API refused the request itself, for
   example an unsupported language or sample rate. The message quotes the API's
   text.
+- `metrics_collected` events: the STT reports the duration of the audio pushed
+  to it about every 5 s and at the end of a stream. `enable_metrics` existed and
+  did nothing; `enable_metrics=False` switches the events off.
 
 ### Changed
 
+- `END_OF_SPEECH` now follows each final transcript instead of coming only at the
+  end of the stream; the next text sends `START_OF_SPEECH` again. Without it, an
+  `AgentSession` with `turn_detection="stt"` did not answer until the stream
+  ended. In that mode an agent may now answer too early when someone pauses
+  mid-sentence; the README says how to switch that off. Other turn detection
+  modes ignore the event.
+- LiveKit's resampler, which filters, now converts every input to 16 kHz.
+  `sample_rate` is accepted and has no effect. With `sample_rate=48000`, for
+  example, sound above 8 kHz used to fold back into the speech.
 - The plugin now reads why the API closed a connection, says so in the error,
   and retries only when that can help. Before, every close became "server closed
   the connection before end of input" and was retried.
@@ -48,6 +60,30 @@ bump may change behaviour).
 
 ### Fixed
 
+- The last words of a session are no longer cut off when the engine needs more
+  than 0.5 s between two finals at the end, or more than 5 s for the last one
+  while it still sends partial results. The stream now ends when the API says it
+  is done or closes the connection, else after 5 s without an answer and 30 s at
+  most. An engine that neither says so nor closes takes 5 s to end instead of
+  0.5 s.
+- A stream ends as soon as the API says it is done, also when the connection
+  stays open.
+- Speaker labels: `start_time` and `end_time` are now times in your audio. They
+  ran ahead by the 20 ms each audio chunk repeats, a quarter of the elapsed time
+  with the default settings, and by the silence `flush()` adds.
+- Interruptions far apart no longer add up until the stream gives up: a
+  connection that outlived the connect timeout and still gets answers from the
+  engine starts the count again, also while nobody speaks.
+- An error after the end of the audio no longer fails a stream whose transcripts
+  were delivered (livekit-agents 1.9). When nothing was delivered, the error now
+  says what went wrong.
+- `stride_overlap_ms` that is negative or not below `chunk_duration_ms` raises
+  `ConfigurationError` from `VoxistSTT(...)`. It used to fail in `stream()` and
+  leave a connection open.
+- A cancelled `wait_for_initialization()` no longer leaves the plugin not ready
+  for good.
+- A `stream` closed while it was connecting no longer leaves that connection
+  open.
 - `wait_for_initialization()` and `async with` no longer report a temporary
   refusal (1008 without a text) as a rejected key, which kept the plugin not
   ready for good. A revoked key is now permanent there instead of being checked

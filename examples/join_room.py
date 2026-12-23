@@ -50,12 +50,11 @@ async def main():
     jwt_token = token.to_jwt()
 
     # Initialize Voxist STT
-    # LiveKit sends audio at 48kHz, so we configure for that
+    # LiveKit sends audio at 48kHz; the stream resamples it by itself
     voxist_stt = voxist.VoxistSTT(
         api_key=os.environ.get("VOXIST_API_KEY"),
         base_url=os.environ.get("VOXIST_BASE_URL", "wss://api-asr.voxist.com/ws"),
         language="fr",
-        sample_rate=48000,  # Match LiveKit's 48kHz output
         interim_results=True,
         chunk_duration_ms=500,  # Larger chunks (500ms instead of 100ms)
     )

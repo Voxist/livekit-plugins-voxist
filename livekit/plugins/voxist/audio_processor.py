@@ -155,7 +155,9 @@ class AudioProcessor:
         Resample audio from input sample rate to target sample rate.
 
         Uses simple decimation for integer ratios (e.g., 48kHz -> 16kHz).
-        For non-integer ratios, uses linear interpolation.
+        For non-integer ratios, uses linear interpolation. There is no filter,
+        so sound above half the target rate folds back into the speech band.
+        VoxistSTT does not use this: LiveKit resamples for it, with a filter.
 
         Args:
             audio: Int16 audio samples at input sample rate

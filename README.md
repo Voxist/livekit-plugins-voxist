@@ -91,18 +91,26 @@ export VOXIST_LANGUAGE="fr"
 stt = voxist.VoxistSTT(
     api_key="voxist_...",
     language="fr",
-    sample_rate=16000,
     interim_results=True,
     chunk_duration_ms=100,       # Audio chunk size
-    stride_overlap_ms=20,        # Chunk overlap for accuracy
+    stride_overlap_ms=20,        # Repeated at each chunk start; less than chunk_duration_ms
     preserve_short_frames=True,  # Keep PCM16 frames under 160 bytes (False skips them)
     connection_timeout=10.0,     # Bounds the token exchange and the dial
     punctuation_mode=None,       # "Dictated" keeps spoken punctuation (fr only, gateway V2 flag)
     ssl_context=None,            # For a private-CA deployment; verification is never disabled
     validate_websocket=True,     # wait_for_initialization() / async with probe the WebSocket once
     flush_silence_seconds=0.4,   # Silence a mid-session flush() puts on the wire (0.1-3.0 s, 100 ms steps)
+    enable_metrics=True,         # Report how much audio you pushed (metrics_collected)
 )
 ```
+
+Push frames at any sample rate: LiveKit resamples them to the 16 kHz the API
+takes. `sample_rate` is still accepted and no longer changes anything.
+
+With `enable_metrics=True` (the default), the STT emits LiveKit's
+`metrics_collected` event about every 5 s of audio and at the end of a stream.
+Its `audio_duration` counts the audio you pushed, without the repeated overlap
+and without the silence a `flush()` adds.
 
 Frames are kept down to one sample (`preserve_short_frames=True`, the
 default), including a short last frame before a flush. Set it to `False` to
@@ -111,6 +119,28 @@ restore the earlier behaviour of skipping frames smaller than 160 bytes
 only a producer that pushes its own odd-sized frames is affected. This option
 leaves the configured overlap unchanged. Set `stride_overlap_ms=0` separately
 to avoid repeating boundary samples.
+
+### End of speech and turn detection
+
+The stream sends `END_OF_SPEECH` after each final transcript. An `AgentSession`
+with `turn_detection="stt"` needs it to know that the user's turn is over.
+
+**An agent in that mode may answer too early when someone pauses
+mid-sentence**: the engine finalizes on a short silence, whether or not the
+sentence is complete. To switch this off, let something else decide the turn.
+LiveKit ignores this event in every other mode:
+
+```python
+session = AgentSession(stt=stt, vad=vad, turn_handling={"turn_detection": "vad"}, ...)
+```
+
+LiveKit's turn detector model, or `"manual"`, work as well. To stay on `"stt"`
+and only wait longer for the user to go on, raise the minimum delay (0.5 s by
+default):
+
+```python
+turn_handling={"turn_detection": "stt", "endpointing": {"min_delay": 1.5}}
+```
 
 ### Finalizing at the end of speech
 

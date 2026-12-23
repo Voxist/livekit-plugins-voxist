@@ -465,8 +465,12 @@ class TestLiveSession:
             stream.push_frame(tone())
             await asyncio.sleep(0.5)
             stream.end_input()
+            async def read_to_the_end():
+                async for _ in stream:
+                    pass
+
             with pytest.raises(TranscriptLostError, match=f"close code {code}"):
-                await asyncio.wait_for(stream.__anext__(), timeout=1.0)
+                await asyncio.wait_for(read_to_the_end(), timeout=1.0)
             assert len(server.dialed_at) == 1
         finally:
             await stream.aclose()

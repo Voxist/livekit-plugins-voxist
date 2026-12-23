@@ -221,11 +221,27 @@ class TestLabelsOff:
 
 @pytest.mark.integration
 class TestLabelsWithFinals:
+    async def test_times_are_the_callers_with_the_default_overlap(self):
+        """The engine counts the 20 ms each 100 ms chunk repeats; callers do not."""
+        server = await start_server("with-transcript")
+        try:
+            events = await run_session(server, 14.3, diarize=True)
+        finally:
+            await server.stop()
+        got = finals(events)
+        assert len(got) == len(EXPECTED_TURNS)
+        for f, (_, _, start, end) in zip(got, EXPECTED_TURNS, strict=True):
+            # 80 ms of new audio in each 100 ms; a repeated part adds up to 20 ms.
+            assert start * 0.8 - 0.01 <= f.start_time <= start * 0.8 + 0.03
+            assert end * 0.8 - 0.01 <= f.end_time <= end * 0.8 + 0.03
+
     async def test_one_final_per_speaker_turn(self, caplog):
         server = await start_server("with-transcript")
         try:
             with caplog.at_level(logging.INFO, logger=LOGGER):
-                events = await run_session(server, 14.3, diarize=True)
+                events = await run_session(
+                    server, 14.3, diarize=True, stride_overlap_ms=0
+                )
         finally:
             await server.stop()
         got = finals(events)
@@ -244,7 +260,7 @@ class TestLabelsWithFinals:
         # The resume id never reaches a log.
         assert "PyuMHn1KTmucDxorPE1eb2fiG2U0A65Kt6k-irFg49c" not in messages
         # The session still ends as one: start, finals, end.
-        types = [e.type for e in events]
+        types = [e.type for e in events if e.type != SpeechEventType.RECOGNITION_USAGE]
         assert types[0] == SpeechEventType.START_OF_SPEECH
         assert types[-1] == SpeechEventType.END_OF_SPEECH
 
@@ -586,7 +602,7 @@ async def test_labelled_final_after_a_redial_is_on_the_stream_clock():
     )
     conn1 = script[: cut_at + 1] + [{"conn": 1, "at": 7.5, "from": "client", "close": 1006}]
     server = await start_server([conn1, script])
-    stt = make_stt(server, diarize=True)
+    stt = make_stt(server, diarize=True, stride_overlap_ms=0)
     try:
         stream = stt.stream(
             conn_options=APIConnectOptions(max_retry=2, retry_interval=0.1, timeout=10)

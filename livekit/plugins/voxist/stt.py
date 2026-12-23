@@ -222,7 +222,9 @@ class VoxistSTT(STT):
         Args:
             api_key: Voxist API key (or use VOXIST_API_KEY env var)
             language: Language code (fr, en, de, it, es, nl, pt, sv, fr-medical)
-            sample_rate: Audio sample rate in Hz (default: 16000)
+            sample_rate: No effect on the audio: LiveKit resamples frames of
+                any rate to the 16 kHz the API takes. Kept so that existing
+                calls still work.
             base_url: WebSocket endpoint URL
             interim_results: Enable partial transcription results
             connection_pool_size: Accepted for backwards compatibility and
@@ -396,6 +398,12 @@ class VoxistSTT(STT):
         if chunk_duration_ms < 50 or chunk_duration_ms > 500:
             raise ConfigurationError(
                 f"chunk_duration_ms must be 50-500ms, got {chunk_duration_ms}"
+            )
+
+        if not 0 <= stride_overlap_ms < chunk_duration_ms:
+            raise ConfigurationError(
+                f"stride_overlap_ms must be 0 to {chunk_duration_ms - 1}ms "
+                f"(less than chunk_duration_ms), got {stride_overlap_ms}"
             )
 
         # No silent lies about dead parameters: both are accepted only for
@@ -988,6 +996,11 @@ class VoxistSTT(STT):
         if config:
             try:
                 await ws.send_str(json.dumps({"config": config}))
+            except asyncio.CancelledError:
+                # Nobody else knows this socket yet, so nobody else can close
+                # it, and a cancelled task cannot wait for a polite close.
+                self._abort_probe_transport(ws)
+                raise
             except Exception as e:
                 # Usually the server closed first and said why; nobody reads
                 # this socket yet, so the close is still waiting on it.
@@ -1665,23 +1678,21 @@ class VoxistSTT(STT):
             self._init_error = None
 
         if self._init_state == InitializationState.NOT_STARTED:
-            # No background task, initialize on demand
-            try:
-                await asyncio.wait_for(self._initialize_pool(), timeout=timeout)
-                # _initialize_pool records its own outcome and swallows
-                # non-auth errors (streams may still succeed on demand), so
-                # the state - not the absence of an exception - is the result.
-            except asyncio.TimeoutError:
-                self._record_init_failure(
-                    asyncio.TimeoutError(
-                        f"Initialization timed out after {timeout}s"
-                    )
-                )
-                return False
-            except Exception as e:
-                self._record_init_failure(e)
-                return False
-        elif (
+            # No background task yet. A task, like the one the constructor
+            # starts, and not a plain await: a caller that is cancelled must
+            # not leave the state at RUNNING with nothing running.
+            # One still running after an earlier timeout is waited for again:
+            # cancelling it would cancel whoever else waits for it.
+            self._init_state = InitializationState.RUNNING
+            if (
+                self._init_task is None
+                or self._init_task.done()
+                or self._init_task.get_loop() is not asyncio.get_running_loop()
+            ):
+                self._init_task = asyncio.create_task(self._initialize_pool())
+                self._init_task.add_done_callback(self._retrieve_init_exception)
+
+        if (
             self._init_state != InitializationState.COMPLETED
             and self._init_task is not None
         ):

@@ -202,8 +202,10 @@ class TestInterimDeliveryIsSessionScoped:
             await asyncio.sleep(0.05)
             feed_ws_error(ws1)  # connection reset during the drain
 
+        # Nothing is left to send and the audio is gone, so the verdict comes
+        # in the same run, on the session's facts.
         task = asyncio.create_task(attempt1())
-        with pytest.raises(APIConnectionError):
+        with caplog.at_level(logging.WARNING, logger="livekit.plugins.voxist"):
             await asyncio.wait_for(stream._run(), timeout=5.0)
         await task
 
@@ -211,10 +213,6 @@ class TestInterimDeliveryIsSessionScoped:
             "precondition: the text really did reach the caller"
         )
         assert ws1.sent_text == ["Done"], "precondition: attempt 1 wrote Done"
-
-        # Attempt 2, the framework's retry: nothing left to send, audio gone.
-        with caplog.at_level(logging.WARNING, logger="livekit.plugins.voxist"):
-            await asyncio.wait_for(stream._run(), timeout=5.0)
 
         assert stream._session_complete, (
             "the session's text was delivered as interims; a retry must not "
@@ -357,7 +355,9 @@ class TestUnintelligibleAudioIsNotLostAudio:
             "the engine said it had nothing to transcribe; that is an answer, "
             "not a lost transcript"
         )
-        assert emitted_types(events) == [], "there was nothing to deliver"
+        assert emitted_types(events) == [
+            SpeechEventType.RECOGNITION_USAGE
+        ], "there was nothing to deliver"
         assert any("empty result" in r.message for r in caplog.records), (
             "an empty session must be traceable to the engine's own verdict"
         )
@@ -488,8 +488,11 @@ class TestEngineThatNeverClosesTheSocket:
             await asyncio.sleep(0.05)
             stream.end_input()
             await asyncio.sleep(0.05)
-            # The engine answers and then holds the socket open forever.
+            # The engine answers, says so, and holds the socket open forever.
             ws.feed_json({"type": "final", "text": "bonjour", "confidence": 0.9})
+            ws.incoming.put_nowait(
+                SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data="Done!")
+            )
 
         loop = asyncio.get_running_loop()
         start = loop.time()
@@ -533,6 +536,9 @@ class TestEngineThatNeverClosesTheSocket:
             ws.feed_json({"type": "final", "text": "premier segment"})
             await asyncio.sleep(0.1)  # decode time, well inside the idle bound
             ws.feed_json({"type": "final", "text": "second segment"})
+            ws.incoming.put_nowait(
+                SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data="Done!")
+            )
 
         task = asyncio.create_task(scenario())
         await asyncio.wait_for(stream._run(), timeout=5.0)
@@ -563,6 +569,9 @@ class TestEngineThatNeverClosesTheSocket:
             # Five times the idle bound: a slow decode, not a wedge.
             await asyncio.sleep(1.0)
             ws.feed_json({"type": "final", "text": "bonjour"})
+            ws.incoming.put_nowait(
+                SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data="Done!")
+            )
 
         task = asyncio.create_task(scenario())
         await asyncio.wait_for(stream._run(), timeout=5.0)
@@ -684,21 +693,21 @@ class TestDrainStillReportsFactsNotVerdicts:
         """
         Returning None on a closed socket must keep the fall-through path that
         inspects the receive task's exception: a transport error during the
-        drain is an interruption, not a conclusion.
+        drain is an interruption, not a conclusion, and the loss names it.
         """
         ws = FakeWS()
         stream = await make_stream(dial=AsyncMock(return_value=ws))
         mock_event_ch(stream)
 
         async def scenario():
-            stream._input_ch.send_nowait(frame(1600))
+            stream._input_ch.send_nowait(speech_frame())
             await asyncio.sleep(0.05)
             stream.end_input()
             await asyncio.sleep(0.05)
             feed_ws_error(ws)
 
         task = asyncio.create_task(scenario())
-        with pytest.raises(APIConnectionError):
+        with pytest.raises(TranscriptLostError, match="connection error"):
             await asyncio.wait_for(stream._run(), timeout=5.0)
         await task
         assert not stream._session_complete

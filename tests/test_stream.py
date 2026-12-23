@@ -645,8 +645,12 @@ class TestRunOutcome:
         emitted = [c.args[0].type for c in stream._event_ch.send_nowait.call_args_list]
         from livekit.agents.stt import SpeechEventType
 
-        assert SpeechEventType.FINAL_TRANSCRIPT in emitted
-        assert emitted[-1] == SpeechEventType.END_OF_SPEECH
+        assert emitted == [
+            SpeechEventType.START_OF_SPEECH,
+            SpeechEventType.FINAL_TRANSCRIPT,
+            SpeechEventType.END_OF_SPEECH,
+            SpeechEventType.RECOGNITION_USAGE,
+        ]
 
     @pytest.mark.asyncio
     async def test_server_close_before_done_is_an_interruption(self):
@@ -678,12 +682,12 @@ class TestRunOutcome:
         dial.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_drain_timeout_without_any_audio_stays_retryable(self, monkeypatch):
+    async def test_drain_timeout_without_any_audio_completes_empty(self, monkeypatch):
         """
-        A server that ignores Done on a session that never carried audio is
-        a FAILED attempt, not a silent success - and since nothing was
-        consumed, the failure stays retryable (the retry completes empty via
-        the zero-audio short-circuit). end_input() lands AFTER the dial here:
+        A server that ignores Done on a session that never carried audio has
+        lost nothing, and with the input ended no retry could send anything:
+        the session completes empty at once, through the same zero-audio
+        short-circuit a retry used to reach. end_input() lands AFTER the dial:
         landing before it would legitimately skip the dial entirely.
         """
         monkeypatch.setattr(VoxistSTTStream, "SESSION_DRAIN_TIMEOUT_SECONDS", 0.2)
@@ -697,12 +701,11 @@ class TestRunOutcome:
         await asyncio.sleep(0.05)  # dialed; the send loop is waiting on input
         stream.end_input()
 
-        with pytest.raises(APIConnectionError, match="no transcript"):
-            await asyncio.wait_for(run_task, timeout=5.0)
+        await asyncio.wait_for(run_task, timeout=5.0)
         elapsed = loop.time() - start
 
         assert elapsed < 3.0, "the drain must still be bounded"
-        assert not stream._session_complete
+        assert stream._session_complete
         assert ws.sent_text == ["Done"]
 
     @pytest.mark.asyncio
@@ -914,7 +917,8 @@ class TestExhaustedInputRetry:
         stream.end_input()
 
         # Attempt 1: consumes the frame and the sentinel, fails on Done.
-        with pytest.raises(APIConnectionError):
+        # Nothing is left for a retry, so the honest verdict comes at once.
+        with pytest.raises(TranscriptLostError, match="cannot be replayed"):
             await asyncio.wait_for(stream._run(), timeout=5.0)
 
         assert stream._audio_consumed
@@ -958,8 +962,9 @@ class TestExhaustedInputRetry:
         stream._input_ch.send_nowait(speech_frame())
         stream.end_input()  # REAL path: trailing sentinel + close
 
-        # Attempt 1 dies on the frame; the sentinel is still queued.
-        with pytest.raises(APIConnectionError):
+        # Attempt 1 dies on the frame; the sentinel is still queued, and the
+        # same guard already gives the verdict here.
+        with pytest.raises(TranscriptLostError):
             await asyncio.wait_for(stream._run(), timeout=5.0)
         assert stream._audio_consumed
         assert stream._input_ch.qsize() == 1, (
@@ -1112,6 +1117,7 @@ class TestCompletionGate:
         assert emitted == [
             SpeechEventType.START_OF_SPEECH,
             SpeechEventType.END_OF_SPEECH,
+            SpeechEventType.RECOGNITION_USAGE,
         ], f"START_OF_SPEECH must be matched even when the session fails: {emitted}"
         assert not stream._speaking
 
@@ -1141,7 +1147,9 @@ class TestCompletionGate:
         await task
 
         emitted = [c.args[0].type for c in events.send_nowait.call_args_list]
-        assert emitted[-1] == SpeechEventType.END_OF_SPEECH
+        assert [t for t in emitted if t != SpeechEventType.RECOGNITION_USAGE][
+            -1
+        ] == SpeechEventType.END_OF_SPEECH
         assert not stream._speaking
 
     @pytest.mark.asyncio
@@ -4320,6 +4328,7 @@ class TestRoundFourteenRegressions:
         monkeypatch.setattr(
             VoxistSTTStream, "SESSION_DRAIN_TIMEOUT_SECONDS", 0.8, raising=False
         )
+        monkeypatch.setattr(VoxistSTTStream, "SESSION_DRAIN_MAX_SECONDS", 0.8)
         ws = FakeWS()  # never closes
         stream = await make_stream(dial=AsyncMock(return_value=ws))
         mock_event_ch(stream)
@@ -4632,6 +4641,7 @@ class TestRoundSixteenRegressions:
         monkeypatch.setattr(
             VoxistSTTStream, "SESSION_DRAIN_TIMEOUT_SECONDS", 0.8, raising=False
         )
+        monkeypatch.setattr(VoxistSTTStream, "SESSION_DRAIN_MAX_SECONDS", 0.8)
         ws = FakeWS()  # never closes
         stream = await make_stream(dial=AsyncMock(return_value=ws))
         mock_event_ch(stream)

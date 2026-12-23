@@ -1,4 +1,4 @@
-"""A time limit that never loses a cancellation."""
+"""A time limit that does not lose a cancellation as the call completes."""
 
 from __future__ import annotations
 
@@ -16,11 +16,14 @@ T = TypeVar("T")
 
 async def wait_for(awaitable: Awaitable[T], timeout: float | None) -> T:
     """
-    asyncio.wait_for as it is since Python 3.12.
+    What asyncio.wait_for does since Python 3.12.
 
-    Before, it drops a cancellation that arrives as the awaitable completes:
+    Before, that one drops a cancellation that arrives as the awaitable completes:
     the task that was told to stop goes on, and whoever waits for its end,
     like a stream's aclose(), can wait for good.
+
+    On Python 3.10 a cancellation at the very moment the time runs out still
+    shows as TimeoutError only.
 
     Raises:
         asyncio.TimeoutError: the time ran out; the awaitable was cancelled.

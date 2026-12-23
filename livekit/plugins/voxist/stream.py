@@ -462,6 +462,8 @@ class VoxistSTTStream(RecognizeStream):
             conn_options: LiveKit connection options
             enable_metrics: Whether to emit metrics events
         """
+        self._closing = False
+
         # Before super().__init__, which starts the session: settings that are
         # refused here must not leave one running. livekit resamples to the
         # wire rate, with a filter, so the processor only cuts chunks.
@@ -830,6 +832,11 @@ class VoxistSTTStream(RecognizeStream):
             )
         )
 
+    async def aclose(self) -> None:
+        """Close this stream at once."""
+        self._closing = True
+        await super().aclose()
+
     def _input_exhausted(self) -> bool:
         """The input ended and nothing but sentinels is left in it."""
         return (
@@ -942,6 +949,11 @@ class VoxistSTTStream(RecognizeStream):
         # billing event); it cannot lose audio and cannot invent an outcome,
         # because whatever happens on that socket is judged by the gate.
         input_exhausted = self._input_exhausted()
+
+        if self._closing:
+            # aclose() cancelled an earlier attempt just as its time limit
+            # struck, and it failed with that instead (Python 3.10, _wait.py).
+            raise asyncio.CancelledError
 
         if input_exhausted and not self._audio_consumed:
             # No audio carrying signal ever entered this session (end_input()

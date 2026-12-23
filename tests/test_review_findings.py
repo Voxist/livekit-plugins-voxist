@@ -13,6 +13,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 from aiohttp import ClientSession, ClientWebSocketResponse, web
+from livekit.agents import APIConnectionError
 from livekit.agents.stt import SpeechEventType
 from livekit.agents.types import APIConnectOptions
 
@@ -517,6 +518,31 @@ class TestClosing:
             assert stream._task.cancelled()
             await stream.aclose()
             await wait_until(lambda: server.open == 0)
+            await stt.aclose()
+
+    async def test_a_close_that_shows_as_a_failed_dial_still_ends_it(self, monkeypatch):
+        """Python 3.10, as the dial's time limit and aclose() coincide."""
+        real, dialing = VoxistSTT._dial, asyncio.Event()
+
+        async def timed_out(self, *args, **kwargs):
+            if dialing.is_set():
+                return await real(self, *args, **kwargs)
+            dialing.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                raise APIConnectionError("the dial timed out") from None
+
+        monkeypatch.setattr(VoxistSTT, "_dial", timed_out)
+        async with Server(nothing) as server:
+            stt = server.stt()
+            stream = stt.stream(conn_options=APIConnectOptions(retry_interval=0.01))
+            stream.push_frame(tone())
+            await asyncio.wait_for(dialing.wait(), 3)
+            closing = asyncio.create_task(stream.aclose())
+            done, _ = await asyncio.wait({closing}, timeout=3)
+            assert done, "aclose() still waits"
+            assert server.dials == 0
             await stt.aclose()
 
     async def test_a_time_limit_still_limits(self):

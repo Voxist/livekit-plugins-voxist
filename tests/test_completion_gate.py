@@ -32,7 +32,6 @@ from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
-from livekit.agents import APIConnectionError
 from livekit.agents.stt import SpeechEventType
 
 from livekit.plugins.voxist.exceptions import TranscriptLostError
@@ -41,7 +40,6 @@ from livekit.plugins.voxist.stream import VoxistSTTStream, _SessionOutcome
 from .test_stream import (
     DEFAULT_CONFIG,
     FakeWS,
-    frame,
     make_stream,
     mock_event_ch,
     speech_frame,

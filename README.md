@@ -110,7 +110,8 @@ takes. `sample_rate` is still accepted and no longer changes anything.
 With `enable_metrics=True` (the default), the STT emits LiveKit's
 `metrics_collected` event about every 5 s of audio and at the end of a stream.
 Its `audio_duration` counts the audio you pushed, without the repeated overlap
-and without the silence a `flush()` adds.
+and without the silence a `flush()` adds. Audio skipped because the connection
+could not keep up is not counted.
 
 Frames are kept down to one sample (`preserve_short_frames=True`, the
 default), including a short last frame before a flush. Set it to `False` to

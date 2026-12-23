@@ -628,6 +628,8 @@ class VoxistSTTStream(RecognizeStream):
         self._server_close: tuple[int | None, str | None] | None = None
         self._busy_in_a_row = 0
         self._last_failure = ""
+        # Per ATTEMPT: finals that carried text.
+        self._text_finals_this_attempt = 0
         # Per ATTEMPT: the API's JSON end of session arrived after our Done.
         self._api_sent_done = False
         # Per ATTEMPT: the engine's clock against the caller's audio.
@@ -723,6 +725,7 @@ class VoxistSTTStream(RecognizeStream):
         self._last_progress_at = None
         self._last_final_at = None
         self._finals_count_this_attempt = 0
+        self._text_finals_this_attempt = 0
         self._last_text_transcript_at = None
         self._api_sent_done = False
         self._audio_clock = self._new_audio_clock()
@@ -765,16 +768,22 @@ class VoxistSTTStream(RecognizeStream):
                 raise refusal from failure
             if isinstance(failure, TranscriptLostError) or not self._input_exhausted():
                 raise
-            # No attempt can send anything more, so what the session delivered
-            # decides now. Until livekit-agents 1.9 its retry led to the same
-            # verdict; since then it fails such a session without one.
-            if self._server_close is None:  # else _closed_by_server named it
-                self._last_failure = str(failure)
+            # No attempt can send anything more, so the gate decides now. Until
+            # livekit-agents 1.9 its retry led there; since then it fails such
+            # a session without a verdict.
+            self._last_failure = str(failure)
             logger.debug(
                 f"Stream {self._session_id} failed after its input was used "
                 f"up: {failure}"
             )
-            await self._run()
+            if self._real_audio_this_attempt:
+                # Judged before another _run clears what this attempt did: the
+                # finals of an earlier one must not hide that this turn is lost.
+                self._finish_session(
+                    self._outcome(concluded=False, detail=self._last_failure)
+                )
+            else:
+                await self._run()
         finally:
             # Structural backstop for END_OF_SPEECH. The gate emits it on
             # every verdict it renders, but an attempt can also end by
@@ -1200,6 +1209,7 @@ class VoxistSTTStream(RecognizeStream):
         # full backstop and reported concluded=False on a final it had
         # actually delivered. A counter cannot alias.
         finals_before_done = self._finals_count_this_attempt
+        text_finals_before_done = self._text_finals_this_attempt
         # With speaker labels on, the API holds a final until its labels are
         # known, and "Done!" behind the last of them, each at most
         # DIARIZE_LABEL_WAIT_SECONDS: the backstop grows by that much.
@@ -1213,11 +1223,11 @@ class VoxistSTTStream(RecognizeStream):
             if self._labels_on:
                 backstop += DIARIZE_LABEL_WAIT_SECONDS
             # The server is still working while text keeps coming, so the wait
-            # counts from its last answer. Bounded all the same.
+            # counts from its last answer. Bounded all the same. Empty finals
+            # are no answer: the engine can send them without end, and before
+            # the one that has the text.
             last_answer_at = max(
-                drain_started,
-                self._last_final_at or drain_started,
-                self._last_text_transcript_at or drain_started,
+                drain_started, self._last_text_transcript_at or drain_started
             )
             deadline = min(
                 last_answer_at + backstop,
@@ -1226,6 +1236,7 @@ class VoxistSTTStream(RecognizeStream):
             answered_after_done = (
                 self._finals_count_this_attempt > finals_before_done
             )
+            text_after_done = self._text_finals_this_attempt > text_finals_before_done
             # The API's own end of session, sent behind the last final and its
             # labels. It closes right after, so this only saves the wait for a
             # close that is slow to come.
@@ -1236,13 +1247,13 @@ class VoxistSTTStream(RecognizeStream):
                 )
             # The engine's "Done!" is weaker: it has been seen to outrun the
             # decode on a loaded server. So it ends the session only together
-            # with a final after our Done (or labels, which come before it)
-            # and POST_FINAL_IDLE_SECONDS of quiet. That quiet alone does not:
-            # the next final can be longer in coming.
+            # with a final with text after our Done (or labels, which come
+            # before it) and POST_FINAL_IDLE_SECONDS of quiet. That quiet alone
+            # does not: the next final can be longer in coming.
             acked_at = self._engine_acked_done_at
             if (
                 acked_at is not None
-                and (answered_after_done or self._labels_on)
+                and (text_after_done or self._labels_on)
                 and now - max(acked_at, last_answer_at) >= self.POST_FINAL_IDLE_SECONDS
             ):
                 return self._outcome(
@@ -1924,6 +1935,7 @@ class VoxistSTTStream(RecognizeStream):
                 self._note_frame_duration(_frame_seconds(data))
                 if self._backlog_exceeds_the_bound():
                     self._note_dropped_frame()
+                    self._audio_clock.skipped(data.samples_per_channel)
                     continue
 
                 self._unreported_seconds += _frame_seconds(data)
@@ -2287,8 +2299,8 @@ class VoxistSTTStream(RecognizeStream):
         reading: no evidence of loss.
 
         Coherence with the empty-result exemption is by construction, not by
-        coordination: a text partial also latches _speaking, and the exemption
-        requires `not _speaking`, so no session can take both the "engine
+        coordination: a text partial also stamps _last_text_transcript_at, and
+        the exemption requires that to be None, so no session can take both the "engine
         found nothing" path and this "text went unfinalized" warning.
         """
         if self._open_segment is None:
@@ -3147,6 +3159,7 @@ class VoxistSTTStream(RecognizeStream):
 
                 self._final_received = True
                 self._final_received_this_attempt = True
+                self._text_finals_this_attempt += 1
                 confidence = self._extract_confidence(data)
                 turns = self._speaker_turns(data)
                 if turns is None:

@@ -8,6 +8,7 @@ receives the socket and the number of the connection (from 0).
 import asyncio
 import contextlib
 import time
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -17,6 +18,7 @@ from livekit.agents.types import APIConnectOptions
 
 from livekit import rtc
 from livekit.plugins.voxist import ConfigurationError, VoxistSTT
+from livekit.plugins.voxist.connection import VoxistDialer
 from livekit.plugins.voxist.exceptions import TranscriptLostError
 from livekit.plugins.voxist.stream import VoxistSTTStream
 
@@ -264,6 +266,80 @@ class TestEndOfSession:
         assert [e.recoverable for e in errors] == [False]
 
 
+    @pytest.mark.parametrize("how", ["error", "drop", "close"])
+    async def test_a_turn_lost_on_a_later_connection_is_not_a_success(self, how):
+        """The first connection's final says nothing about the second's audio."""
+
+        async def handler(s, n):
+            await s.until_audio()
+            if n == 0:
+                await s.final("turn one")
+                s.drop()
+                return
+            await s.until_done()
+            if how == "error":
+                await s.ws.send_json({"type": "error", "message": "engine gone"})
+                await s.stay_open()
+            elif how == "drop":
+                s.drop()
+            else:
+                await s.ws.close(code=1011, message=b"engine gone")
+
+        async with Server(handler) as server:
+            stt, errors, got = server.stt(), [], []
+            stt.on("error", errors.append)
+            stream = stt.stream(conn_options=APIConnectOptions(retry_interval=0.01))
+            stream.push_frame(tone())
+            await wait_until(lambda: server.dials == 1)
+
+            async def read():
+                async for event in stream:
+                    got.append(event)
+
+            reading = asyncio.create_task(read())
+            stream.push_frame(tone())
+            await wait_until(lambda: texts(got))
+            await wait_until(lambda: errors)
+            for _ in range(20):
+                stream.push_frame(tone())
+            await wait_until(lambda: server.dials == 2)
+            stream.end_input()
+            cause = "no transcript was produced" if how == "drop" else "engine gone"
+            with pytest.raises(TranscriptLostError, match=cause):
+                await asyncio.wait_for(reading, 10)
+            await stt.aclose()
+        assert texts(got) == ["turn one"]
+        assert errors[-1].recoverable is False
+
+    async def test_empty_finals_do_not_hold_the_stream(self, monkeypatch):
+        monkeypatch.setattr(VoxistSTTStream, "SESSION_DRAIN_TIMEOUT_SECONDS", 0.6)
+
+        async def handler(s, n):
+            await s.until_done()
+            await s.final("said")
+            while not s.ws.closed:
+                await s.final("", 1)
+                await asyncio.sleep(0.1)
+
+        async with Server(handler) as server:
+            events, seconds = await session(server.stt())
+        assert texts(events) == ["said"]
+        assert seconds < 1.5
+
+    async def test_an_empty_final_behind_an_early_ack_is_not_the_answer(self):
+        async def handler(s, n):
+            await s.until_done()
+            await s.ws.send_str("Done!")
+            await s.final("")
+            await asyncio.sleep(1.0)
+            await s.final("whole", 1)
+            await s.ws.close()
+
+        async with Server(handler) as server:
+            events, _ = await session(server.stt())
+        assert texts(events) == ["whole"]
+
+
 class TestEndOfSpeech:
     async def test_each_final_ends_a_turn_and_the_next_text_starts_one(self):
         async def handler(s, n):
@@ -466,6 +542,33 @@ class TestLabelTimes:
         assert final.start_time == pytest.approx(1.5, abs=0.05)
         assert final.end_time == pytest.approx(2.0, abs=0.05)
 
+    async def test_audio_skipped_on_a_slow_uplink_still_counts(self, monkeypatch):
+        """1 s sent, 1 s skipped, 1 s sent; the label is on the last half second."""
+        seen = []
+
+        def full(self):
+            seen.append(1)
+            return 10 < len(seen) <= 20
+
+        monkeypatch.setattr(VoxistSTTStream, "_backlog_exceeds_the_bound", full)
+
+        async def handler(s, n):
+            await s.ws.send_json({"type": "diarization", "status": "on"})
+            await s.until_done()
+            sent = len(s.audio) / 32000
+            await self.label(s, 0, sent - 0.5, sent)
+            await s.finish()
+
+        async with Server(handler) as server:
+            stt, metrics = server.stt(diarize=True, stride_overlap_ms=0), []
+            stt.on("metrics_collected", metrics.append)
+            events, _ = await session(stt, frames=30)
+            assert len(server.audio[0]) == 2 * 32000
+        final = next(e.alternatives[0] for e in events if e.type == FINAL)
+        assert final.start_time == pytest.approx(2.5, abs=0.05)
+        assert final.end_time == pytest.approx(3.0, abs=0.05)
+        assert sum(m.audio_duration for m in metrics) == pytest.approx(2.0)
+
     async def test_a_new_connection_starts_its_own_count(self):
         async def handler(s, n):
             await s.ws.send_json({"type": "diarization", "status": "on"})
@@ -528,6 +631,31 @@ class TestStartUp:
             assert server.token_requests == 1
             await stt.aclose()
 
+    def test_a_wait_cancelled_with_its_event_loop_can_be_repeated(self):
+        """Two asyncio.run() after each other, as a script may do."""
+        exchanges = []
+
+        async def exchange(self):
+            exchanges.append(1)
+            if len(exchanges) == 1:
+                await asyncio.sleep(30)
+            return "ws://127.0.0.1:9/ws?token=t"
+
+        stt = VoxistSTT(api_key="k", base_url="ws://127.0.0.1:9/ws", validate_websocket=False)
+
+        async def cancelled():
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(stt.wait_for_initialization(5), 0.1)
+
+        async def again():
+            assert await stt.wait_for_initialization(5)
+            await stt.aclose()
+
+        with patch.object(VoxistDialer, "_get_token_url", exchange):
+            asyncio.run(cancelled())
+            asyncio.run(again())
+        assert len(exchanges) == 2
+
     async def test_a_new_attempt_does_not_cancel_who_already_waits(self, monkeypatch):
         monkeypatch.setattr(VoxistSTT, "READINESS_RETRY_COOLDOWN_SECONDS", 0.0)
         async with Server(nothing) as server:
@@ -561,6 +689,24 @@ class TestStartUp:
             stream.push_frame(tone())
             await asyncio.wait_for(sending.wait(), 3)
             assert server.open == 1
+            await stream.aclose()
+            await wait_until(lambda: server.open == 0)
+            await stt.aclose()
+
+    async def test_so_does_one_cancelled_while_it_reads_why(self, monkeypatch):
+        from aiohttp import ClientWebSocketResponse
+
+        async def fails(self, *args, **kwargs):
+            raise ConnectionResetError("test")
+
+        monkeypatch.setattr(ClientWebSocketResponse, "send_str", fails)
+        monkeypatch.setattr(VoxistSTT, "READINESS_APPLICATION_GRACE_SECONDS", 30)
+        async with Server(nothing) as server:
+            stt = server.stt(diarize=True)
+            stream = stt.stream()
+            stream.push_frame(tone())
+            await wait_until(lambda: server.open == 1)
+            await asyncio.sleep(0.2)
             await stream.aclose()
             await wait_until(lambda: server.open == 0)
             await stt.aclose()

@@ -14,7 +14,9 @@ bump may change behaviour).
   text.
 - `metrics_collected` events: the STT reports the duration of the audio pushed
   to it about every 5 s and at the end of a stream. `enable_metrics` existed and
-  did nothing; `enable_metrics=False` switches the events off.
+  did nothing; `enable_metrics=False` switches the events off. They travel
+  through the stream as `RECOGNITION_USAGE` events, which have no
+  `alternatives`: code that iterates a stream has to check `event.type` first.
 
 ### Changed
 
@@ -75,8 +77,9 @@ bump may change behaviour).
   connection that outlived the connect timeout and still gets answers from the
   engine starts the count again, also while nobody speaks.
 - An error after the end of the audio no longer fails a stream whose transcripts
-  were delivered (livekit-agents 1.9). When nothing was delivered, the error now
-  says what went wrong.
+  were delivered (livekit-agents 1.9). When the last connection returned nothing
+  for the speech it was sent, the stream raises `TranscriptLostError`, which says
+  what went wrong, also when earlier connections delivered transcripts.
 - `stride_overlap_ms` that is negative or not below `chunk_duration_ms` raises
   `ConfigurationError` from `VoxistSTT(...)`. It used to fail in `stream()` and
   leave a connection open.

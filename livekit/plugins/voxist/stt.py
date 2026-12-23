@@ -1004,11 +1004,15 @@ class VoxistSTT(STT):
             except Exception as e:
                 # Usually the server closed first and said why; nobody reads
                 # this socket yet, so the close is still waiting on it.
-                code, reason = await read_close(
-                    ws, timeout=self.READINESS_APPLICATION_GRACE_SECONDS
-                )
-                with contextlib.suppress(Exception):
-                    await ws.close()
+                try:
+                    code, reason = await read_close(
+                        ws, timeout=self.READINESS_APPLICATION_GRACE_SECONDS
+                    )
+                    with contextlib.suppress(Exception):
+                        await ws.close()
+                except asyncio.CancelledError:
+                    self._abort_probe_transport(ws)
+                    raise
                 error = final_error(code, reason)
                 if error is not None:
                     raise error from e
@@ -1677,20 +1681,23 @@ class VoxistSTT(STT):
             # records a fresh error through _record_init_failure.
             self._init_error = None
 
-        if self._init_state == InitializationState.NOT_STARTED:
-            # No background task yet. A task, like the one the constructor
-            # starts, and not a plain await: a caller that is cancelled must
-            # not leave the state at RUNNING with nothing running.
-            # One still running after an earlier timeout is waited for again:
+        if self._init_state not in (
+            InitializationState.COMPLETED,
+            InitializationState.FAILED,
+        ) and (
+            self._init_task is None
+            or self._init_task.done()
+            or self._init_task.get_loop() is not asyncio.get_running_loop()
+        ):
+            # Unfinished and nothing here is working on it: never started, or
+            # it ended with the event loop it ran on. A task, like the one the
+            # constructor starts, and not a plain await: a caller that is
+            # cancelled must not leave nothing running. One still running
+            # after an earlier timeout is waited for again instead, since
             # cancelling it would cancel whoever else waits for it.
             self._init_state = InitializationState.RUNNING
-            if (
-                self._init_task is None
-                or self._init_task.done()
-                or self._init_task.get_loop() is not asyncio.get_running_loop()
-            ):
-                self._init_task = asyncio.create_task(self._initialize_pool())
-                self._init_task.add_done_callback(self._retrieve_init_exception)
+            self._init_task = asyncio.create_task(self._initialize_pool())
+            self._init_task.add_done_callback(self._retrieve_init_exception)
 
         if (
             self._init_state != InitializationState.COMPLETED

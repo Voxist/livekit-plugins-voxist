@@ -53,6 +53,7 @@ class AudioClock:
             and caller_audio
             and samples == self._chunk == last.length
             and last.advance == advance
+            and last.audio_at + last.count * advance == self._audio_at
         ):
             last.count += 1
         else:
@@ -63,6 +64,16 @@ class AudioClock:
             self._heard = max(self._heard, self._audio_at + samples)
         self._sent += samples
         self._audio_at += advance
+
+    def skipped(self, samples: int) -> None:
+        """
+        Note caller audio that was never sent.
+
+        The part of a chunk still waiting before the gap is taken to lie
+        behind it, so times in the one chunk across the gap can be early or
+        late by less than a chunk.
+        """
+        self._audio_at += samples
 
     def caller_seconds(self, sent_seconds: float) -> float:
         """The caller's time for a time on the connection. Never goes backwards."""

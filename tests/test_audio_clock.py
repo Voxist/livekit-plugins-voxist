@@ -30,7 +30,10 @@ def send(overlap_ms, steps):
             clock.sent(len(chunk))
 
     for step in steps:
-        if step == "flush":
+        if isinstance(step, tuple):  # ("skip", samples)
+            pushed += step[1]
+            clock.skipped(step[1])
+        elif step == "flush":
             out(processor.flush())
             wire.extend([-1] * 4000)
             clock.sent(1600, caller_audio=False)
@@ -67,6 +70,14 @@ def test_a_time_past_the_end_stays_at_the_end():
     clock, _ = send(20, [16000])
     end = clock.caller_seconds(1000)
     assert 0.9 < end <= 1.0
+
+
+def test_audio_that_was_never_sent_still_counts():
+    """Half a second lost in the middle: what follows is that much later."""
+    clock, wire = send(20, [8000, ("skip", 8000), 8000])
+    for position in [*range(0, 7000), *range(len(wire) - 6000, len(wire) - 1600)]:
+        time = round(clock.caller_seconds(position / RATE) * RATE)
+        assert 0 <= time - wire[position] <= 320, position
 
 
 def test_no_audio_sent_leaves_the_time_alone():

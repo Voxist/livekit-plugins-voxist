@@ -2799,18 +2799,19 @@ class VoxistSTTStream(RecognizeStream):
                     else:
                         logger.debug(
                             f"Stream {self._session_id} ignoring a "
-                            f"Done-prefixed frame before Done was sent: "
-                            f"{msg.data[:40]!r}"
+                            f"Done-prefixed frame before Done was sent "
+                            f"({len(msg.data)} characters)"
                         )
                     continue
                 try:
                     data = json.loads(msg.data)
-                except json.JSONDecodeError:
+                except json.JSONDecodeError as e:
+                    # Size and position only: a truncated transcript is
+                    # invalid JSON too, and what the caller said never goes
+                    # to a log. e.msg is the parser's own fixed text.
                     logger.error(
-                        f"Stream {self._session_id} invalid JSON received"
-                    )
-                    logger.debug(
-                        f"Stream {self._session_id} invalid JSON: {msg.data[:80]}"
+                        f"Stream {self._session_id} invalid JSON received "
+                        f"({len(msg.data)} characters): {e.msg} at {e.pos}"
                     )
                     continue
                 await self._process_result(data)
@@ -3037,7 +3038,7 @@ class VoxistSTTStream(RecognizeStream):
         if not isinstance(data, dict):
             logger.debug(
                 f"Stream {self._session_id} ignoring non-object frame: "
-                f"{str(data)[:80]}"
+                f"{type(data).__name__}"
             )
             return
 
@@ -3160,7 +3161,9 @@ class VoxistSTTStream(RecognizeStream):
         # Interim results (partial transcription)
         if msg_type == "partial":
             if text and self._config["interim_results"]:
-                logger.debug(f"Stream {self._session_id} interim: {text[:50]}")
+                logger.debug(
+                    f"Stream {self._session_id} interim: {len(text)} characters"
+                )
 
                 # Set only when the event actually reaches the caller: the
                 # drain taxonomy uses this flag to decide that "the text was
@@ -3183,7 +3186,11 @@ class VoxistSTTStream(RecognizeStream):
         # Final results (confirmed transcription)
         elif msg_type == "final":
             if text:
-                logger.info(f"Stream {self._session_id} final: {text[:100]}")
+                # The length, never the words: they can be a phone number or
+                # an e-mail address (CWE-532).
+                logger.info(
+                    f"Stream {self._session_id} final: {len(text)} characters"
+                )
 
                 self._final_received = True
                 self._final_received_this_attempt = True

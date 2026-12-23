@@ -282,6 +282,32 @@ async def test_barge_in_closes_the_socket_promptly(fake):
     await tts.aclose()
 
 
+async def test_a_close_that_shows_as_a_timed_out_dial_still_ends_the_stream(fake, monkeypatch):
+    """Python 3.10, as the dial's time limit and aclose() coincide."""
+    real, dialing, sockets = VoxistTTS._connect_once, asyncio.Event(), []
+
+    async def timed_out(self, *, final):
+        if dialing.is_set():
+            sockets.append(await real(self, final=final))
+            return sockets[-1]
+        dialing.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            raise APITimeoutError("the dial timed out") from None
+
+    monkeypatch.setattr(VoxistTTS, "_connect_once", timed_out)
+    tts = make_tts(fake)
+    stream = tts.stream(conn_options=APIConnectOptions(max_retry=2, retry_interval=0.01))
+    stream.push_text("Bonjour")
+    await asyncio.wait_for(dialing.wait(), 3)
+    closing = asyncio.create_task(stream.aclose())
+    done, _ = await asyncio.wait({closing}, timeout=3)
+    assert done, "aclose() still waits"
+    assert all(ws.closed for ws in sockets)
+    await tts.aclose()
+
+
 async def test_handshake_5xx_is_retried_locally_then_succeeds(fake):
     fake.handshake_status = [503]
     tts = make_tts(fake)

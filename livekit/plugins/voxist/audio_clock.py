@@ -69,9 +69,9 @@ class AudioClock:
         """
         Note caller audio that was never sent.
 
-        The part of a chunk still waiting before the gap is taken to lie
-        behind it, so times in the one chunk across the gap can be early or
-        late by less than a chunk.
+        The up to one chunk of audio still waiting before the gap is taken to
+        lie behind it, so times in it are late by the gap. All later times are
+        right.
         """
         self._audio_at += samples
 

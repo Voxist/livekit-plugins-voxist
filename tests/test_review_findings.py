@@ -21,6 +21,7 @@ from livekit.plugins.voxist import ConfigurationError, VoxistSTT
 from livekit.plugins.voxist.connection import VoxistDialer
 from livekit.plugins.voxist.exceptions import TranscriptLostError
 from livekit.plugins.voxist.stream import VoxistSTTStream
+from livekit.plugins.voxist.stt import InitializationState
 
 pytestmark = pytest.mark.no_auto_mock_token
 
@@ -311,6 +312,49 @@ class TestEndOfSession:
         assert texts(got) == ["turn one"]
         assert errors[-1].recoverable is False
 
+    @pytest.mark.parametrize("answer", [None, "", "turn two"])
+    async def test_the_input_ending_before_the_redial_does_not_hide_it(self, answer):
+        """The second connection fails first, the input ends during the pause."""
+
+        async def handler(s, n):
+            await s.until_audio()
+            if n == 0:
+                await s.final("turn one")
+                s.drop()
+                return
+            while len(s.audio) < 32000:
+                await s.until_audio()
+            if answer is not None:
+                await s.final(answer)
+            await s.ws.send_json({"type": "error", "message": "engine gone"})
+            await s.stay_open()
+
+        async with Server(handler) as server:
+            stt, errors, got = server.stt(), [], []
+            stt.on("error", errors.append)
+            stream = stt.stream(conn_options=APIConnectOptions(retry_interval=0.5))
+            stream.push_frame(tone())
+
+            async def read():
+                async for event in stream:
+                    got.append(event)
+
+            reading = asyncio.create_task(read())
+            stream.push_frame(tone())
+            await wait_until(lambda: len(errors) == 1)
+            for _ in range(10):
+                stream.push_frame(tone())
+            await wait_until(lambda: len(errors) == 2)
+            stream.end_input()
+            if answer is None:
+                with pytest.raises(TranscriptLostError, match="engine gone"):
+                    await asyncio.wait_for(reading, 10)
+            else:  # the engine did answer, if only that it heard no words
+                await asyncio.wait_for(reading, 10)
+            await stt.aclose()
+            assert server.dials == 2
+        assert texts(got) == ["turn one"] + ([answer] if answer else [])
+
     async def test_empty_finals_do_not_hold_the_stream(self, monkeypatch):
         monkeypatch.setattr(VoxistSTTStream, "SESSION_DRAIN_TIMEOUT_SECONDS", 0.6)
 
@@ -429,6 +473,26 @@ class TestRetryCount:
             with pytest.raises(Exception, match="after 1 attempts"):
                 await self.run(server)
             assert server.dials == 2
+
+
+class TestStop:
+    async def test_a_task_that_loses_one_cancellation_is_still_stopped(self):
+        """What asyncio.wait_for does before Python 3.12 as its send completes."""
+        lost = []
+
+        async def sending():
+            while True:
+                try:
+                    await asyncio.sleep(30)
+                except asyncio.CancelledError:
+                    if lost:
+                        raise
+                    lost.append(1)
+
+        task = asyncio.create_task(sending())
+        await asyncio.sleep(0)
+        await asyncio.wait_for(VoxistSTTStream._stop(task), 2)
+        assert lost and task.cancelled()
 
 
 class TestSettings:
@@ -655,6 +719,30 @@ class TestStartUp:
             asyncio.run(cancelled())
             asyncio.run(again())
         assert len(exchanges) == 2
+
+    def test_a_warm_up_left_in_a_closed_event_loop_is_started_again(self):
+        """A loop closed without cancelling its tasks never finishes them."""
+
+        async def exchange(self):
+            return "ws://127.0.0.1:9/ws?token=t"
+
+        stt = VoxistSTT(api_key="k", base_url="ws://127.0.0.1:9/ws", validate_websocket=False)
+
+        async def never():
+            await asyncio.Event().wait()
+
+        async def again():
+            assert await stt.wait_for_initialization(5)
+            await stt.aclose()
+
+        old = asyncio.new_event_loop()
+        left = old.create_task(never())
+        old.run_until_complete(asyncio.sleep(0))
+        stt._init_task, stt._init_state = left, InitializationState.RUNNING
+        old.close()
+        with patch.object(VoxistDialer, "_get_token_url", exchange):
+            asyncio.run(again())
+        left._log_destroy_pending = False
 
     async def test_a_new_attempt_does_not_cancel_who_already_waits(self, monkeypatch):
         monkeypatch.setattr(VoxistSTT, "READINESS_RETRY_COOLDOWN_SECONDS", 0.0)

@@ -66,13 +66,16 @@ bump may change behaviour).
   than 0.5 s between two finals at the end, or more than 5 s for the last one
   while it still sends partial results. The stream now ends when the API says it
   is done or closes the connection, else after 5 s without an answer and 30 s at
-  most. An engine that neither says so nor closes takes 5 s to end instead of
-  0.5 s.
+  most. A self-hosted engine that keeps the connection open can take those 5 s:
+  when it does not send `Done!`, or when its last result has no text.
 - A stream ends as soon as the API says it is done, also when the connection
   stays open.
 - Speaker labels: `start_time` and `end_time` are now times in your audio. They
   ran ahead by the 20 ms each audio chunk repeats, a quarter of the elapsed time
   with the default settings, and by the silence `flush()` adds.
+- On Python 3.10 and 3.11, a stream could stop for good, or not close, when its
+  connection failed at the moment a piece of audio had just been sent. It now
+  reports the error and connects again.
 - Interruptions far apart no longer add up until the stream gives up: a
   connection that outlived the connect timeout and still gets answers from the
   engine starts the count again, also while nobody speaks.

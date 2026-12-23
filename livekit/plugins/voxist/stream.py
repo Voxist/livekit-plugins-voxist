@@ -47,7 +47,7 @@ import random
 import time
 from collections import deque
 from collections.abc import Awaitable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import aiohttp
@@ -628,6 +628,10 @@ class VoxistSTTStream(RecognizeStream):
         self._server_close: tuple[int | None, str | None] | None = None
         self._busy_in_a_row = 0
         self._last_failure = ""
+        # The last failed attempt that sent speech got no answer for it. What
+        # earlier ones delivered must not hide that, should the input end
+        # before the next one.
+        self._last_speech_unanswered = False
         # Per ATTEMPT: finals that carried text.
         self._text_finals_this_attempt = 0
         # Per ATTEMPT: the API's JSON end of session arrived after our Done.
@@ -766,12 +770,20 @@ class VoxistSTTStream(RecognizeStream):
             )
             if refusal is not None:
                 raise refusal from failure
-            if isinstance(failure, TranscriptLostError) or not self._input_exhausted():
+            if isinstance(failure, TranscriptLostError):
+                raise
+            self._last_failure = str(failure)
+            if self._real_audio_this_attempt:
+                self._last_speech_unanswered = not (
+                    self._final_received_this_attempt
+                    or self._interim_received_this_attempt
+                    or self._engine_reported_empty_this_attempt
+                )
+            if not self._input_exhausted():
                 raise
             # No attempt can send anything more, so the gate decides now. Until
             # livekit-agents 1.9 its retry led there; since then it fails such
             # a session without a verdict.
-            self._last_failure = str(failure)
             logger.debug(
                 f"Stream {self._session_id} failed after its input was used "
                 f"up: {failure}"
@@ -853,7 +865,6 @@ class VoxistSTTStream(RecognizeStream):
             return error
 
         message = retry_message(code, reason)
-        self._last_failure = why_closed(code, reason)
         if not is_busy(code, reason):
             self._busy_in_a_row = 0
             self._redial_needs_audio = code == IDLE
@@ -965,21 +976,24 @@ class VoxistSTTStream(RecognizeStream):
                 f"Stream {self._session_id} retry found the input already "
                 "consumed by a previous attempt; completing without dialing"
             )
-            self._finish_session(
-                self._outcome(
-                    concluded=False,
-                    detail=(
-                        "the session's audio was consumed by an attempt that "
-                        "failed before delivering it, and streamed audio "
-                        "cannot be replayed"
-                        + (
-                            f" (last error: {self._last_failure})"
-                            if self._last_failure
-                            else ""
-                        )
-                    ),
-                )
+            outcome = self._outcome(
+                concluded=False,
+                detail=(
+                    "the session's audio was consumed by an attempt that "
+                    "failed before delivering it, and streamed audio "
+                    "cannot be replayed"
+                    + (
+                        f" (last error: {self._last_failure})"
+                        if self._last_failure
+                        else ""
+                    )
+                ),
             )
+            if self._last_speech_unanswered:
+                outcome = replace(
+                    outcome, delivered_final=False, delivered_interim=False
+                )
+            self._finish_session(outcome)
             return
 
         try:
@@ -1101,14 +1115,13 @@ class VoxistSTTStream(RecognizeStream):
 
         finally:
             try:
-                # cancel_and_wait (livekit's own helper) never awaits the
-                # children directly - it waits on done-callbacks - so an
+                # _stop never awaits the children directly, so an
                 # OUTER cancellation delivered while we sit here propagates
                 # out of _run as it must. The previous pattern,
                 # `with suppress(CancelledError): await task`, swallowed the
                 # outer task's own cancellation whenever aclose() cancelled
                 # _main_task while this finally was awaiting a child.
-                await utils.aio.cancel_and_wait(send_task, recv_task)
+                await self._stop(send_task, recv_task)
             finally:
                 # Retrieve every completed task's exception. When send and
                 # recv both fail in the same FIRST_COMPLETED wake, only one
@@ -1148,6 +1161,21 @@ class VoxistSTTStream(RecognizeStream):
                         if transport is not None:
                             transport.abort()
                 self._ws = None
+
+    @staticmethod
+    async def _stop(*tasks: asyncio.Task) -> None:
+        """
+        Cancel until they have ended.
+
+        Once is not enough before Python 3.12: asyncio.wait_for drops a
+        cancellation that arrives as its send completes. The send loop then
+        went on to wait for audio, and the stream with it, neither reporting
+        the failure nor dialing again.
+        """
+        while pending := [task for task in tasks if not task.done()]:
+            for task in pending:
+                task.cancel()
+            await asyncio.wait(pending, timeout=0.1)
 
     async def _await_engine_finalization(
         self, recv_task: asyncio.Task

@@ -2991,7 +2991,11 @@ class TestOversizedFrameIsSlicedNotRejected:
 
         async def scenario():
             stream._input_ch.send_nowait(big)
-            await asyncio.sleep(0.2)
+            stop = time.monotonic() + 10
+            while sum(map(len, ws.sent_bytes)) < frame_bytes * 0.99:
+                if time.monotonic() > stop:
+                    break  # the assertion below reports it
+                await asyncio.sleep(0.02)
             ws.feed_json({"type": "final", "text": "bonjour"})
             await asyncio.sleep(0.05)
             stream._input_ch.close()  # end_input

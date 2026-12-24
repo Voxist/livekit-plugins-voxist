@@ -75,6 +75,8 @@ from livekit.agents import (
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
 from livekit.agents.utils import shortuuid
 
+from ._wait import wait_for
+
 logger = logging.getLogger("livekit.plugins.voxist")
 
 #: voxist-tts's fixed WebSocket output rate.
@@ -297,7 +299,7 @@ class VoxistTTS(tts.TTS):
             deadline = time.monotonic() + quiet_s
             while (left := deadline - time.monotonic()) > 0:
                 try:
-                    msg = await asyncio.wait_for(ws.receive(), left)
+                    msg = await wait_for(ws.receive(), left)
                 except asyncio.TimeoutError:
                     return
                 if msg.type == aiohttp.WSMsgType.TEXT:
@@ -341,7 +343,7 @@ class VoxistTTS(tts.TTS):
         opts = self._opts
         retryable = not final
         try:
-            ws = await asyncio.wait_for(
+            ws = await wait_for(
                 self._get_session().ws_connect(
                     opts.url,
                     headers=opts.headers,
@@ -624,10 +626,16 @@ class VoxistTTSStream(tts.SynthesizeStream):
     """Streaming synthesis: text is forwarded as it is pushed, audio as it arrives."""
 
     def __init__(self, *, tts: VoxistTTS, conn_options: APIConnectOptions):
+        self._closing = False
         super().__init__(tts=tts, conn_options=conn_options)
         self._voxist = tts
         self._heard = False
         self._attempts = _Attempts()
+
+    async def aclose(self) -> None:
+        """Close this stream at once."""
+        self._closing = True
+        await super().aclose()
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
         output_emitter.initialize(
@@ -645,6 +653,10 @@ class VoxistTTSStream(tts.SynthesizeStream):
         while True:
             ws = await self._voxist._connect(self._conn_options)
             try:
+                if self._closing:
+                    # aclose() cancelled just as a dial's time limit struck,
+                    # and the next dial went on (Python 3.10, _wait.py).
+                    raise asyncio.CancelledError
                 input_open = await self._segment(ws, output_emitter, first)
             except (aiohttp.ClientError, ConnectionError) as e:
                 raise APIConnectionError(

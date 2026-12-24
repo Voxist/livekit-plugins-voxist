@@ -28,6 +28,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
 
+from ._wait import wait_for
 from .exceptions import AuthenticationError, ConnectionError
 from .log import logger
 from .models import sanitize_url_param
@@ -690,7 +691,7 @@ class VoxistDialer:
                 )
 
             try:
-                ws = await asyncio.wait_for(
+                ws = await wait_for(
                     self._session.ws_connect(
                         ws_url,
                         heartbeat=self._heartbeat_interval,

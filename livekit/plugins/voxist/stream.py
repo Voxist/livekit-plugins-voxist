@@ -25,12 +25,11 @@ One WebSocket per stream, matching the gateway's protocol:
       asr-all/kroko/bench/asr_bench.py:79). Staging routes the primary
       languages to Kroko and production Swedish is already Kroko, so this is
       a live path, not a hypothesis.
-  The plugin therefore ends the exchange on the ENGINE's own post-"Done"
-  transcript plus a short idle period (_await_engine_finalization), and
-  treats a socket close as ONE of two acceptable terminators rather than as
-  the definition of a healthy ending. An earlier version of this docstring
-  asserted the close was THE terminator; every Kroko turn then paid the full
-  drain timeout and was reported as an ending "imposed on us".
+  The plugin therefore ends the exchange on the close, on the API's own
+  {"type": "done"}, or, on an engine that keeps the socket open, on its
+  "Done!" after a post-"Done" final plus a short quiet
+  (_await_engine_finalization). A close is ONE acceptable ending, not the
+  definition of a healthy one.
 - Retrying is owned by livekit: RecognizeStream._main_task already retries
   _run() up to conn_options.max_retry with proper error events. _run therefore
   performs exactly ONE attempt and raises APIConnectionError on interruption.
@@ -44,10 +43,11 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import random
 import time
 from collections import deque
 from collections.abc import Awaitable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import aiohttp
@@ -58,6 +58,7 @@ import numpy as np
 # import, and failing loudly beats diverging quietly.
 from livekit.agents import APIConnectionError, LanguageCode, utils
 from livekit.agents.stt import (
+    RecognitionUsage,
     RecognizeStream,
     SpeechData,
     SpeechEvent,
@@ -66,10 +67,23 @@ from livekit.agents.stt import (
 
 from livekit import rtc  # type: ignore[attr-defined]
 
+from ._wait import wait_for
+from .audio_clock import AudioClock
 from .audio_processor import (
     MAX_FRAME_SIZE_BYTES,
     MIN_FRAME_SIZE_BYTES,
     AudioProcessor,
+)
+from .close_codes import (
+    IDLE,
+    close_of,
+    describe_close,
+    final_error,
+    is_busy,
+    is_close,
+    redial_pause,
+    retry_message,
+    why_closed,
 )
 from .exceptions import ConnectionError as VoxistConnectionError
 from .exceptions import TranscriptLostError
@@ -203,7 +217,7 @@ def _frame_seconds(frame: rtc.AudioFrame) -> float:
     Duration of one caller frame, or 0.0 if it cannot be determined.
 
     Reads the frame's own rate rather than assuming the wire rate: the caller
-    may push 48kHz that the AudioProcessor resamples later, and the backlog
+    may push 48kHz, which livekit resamples on the way in, and the backlog
     bound is about how much of the CALLER's audio is waiting.
     """
     rate = getattr(frame, "sample_rate", 0) or 0
@@ -260,7 +274,7 @@ class VoxistSTTStream(RecognizeStream):
         1. START_OF_SPEECH (when first text detected)
         2. INTERIM_TRANSCRIPT (partial results, if enabled)
         3. FINAL_TRANSCRIPT (one per silence-delimited segment)
-        4. END_OF_SPEECH (when the session ends)
+        4. END_OF_SPEECH (after each final; the next text starts again at 1)
 
     Example:
         stream = stt.stream(language="fr-medical")
@@ -291,51 +305,31 @@ class VoxistSTTStream(RecognizeStream):
     SEND_TIMEOUT_SECONDS = 5.0
 
     # BACKSTOP bound on the post-"Done" drain: how long to keep receiving
-    # from a server that says NOTHING AT ALL after Done. It is not the normal
-    # end-of-turn wait - the normal wait ends on the engine's own post-Done
-    # transcript (POST_FINAL_IDLE_SECONDS) or on a socket close, whichever
-    # the engine does. It is also the ONLY receive-side timeout: during
-    # streaming, transport death is detected by aiohttp's heartbeat, so long
-    # user silences cannot false-trigger it. 5s because: (a) it must be >=
+    # without an answer. It is not the normal end-of-turn wait, which ends on
+    # the API's end of session or on a close (see
+    # _await_engine_finalization). It is also the ONLY receive-side timeout:
+    # during streaming, transport death is detected by aiohttp's heartbeat, so
+    # long user silences cannot false-trigger it. 5s because: (a) it must be >=
     # SEND_TIMEOUT_SECONDS - a server that was still ACKing our sends
     # deserves at least as long to flush its finals as a single send was
     # given; (b) the old 2s bound was arguably too tight for a slow final on
     # a loaded engine; (c) every second here is dead air at end of turn when
     # the server has wedged, so a 30s bound (briefly shipped) meant half a
     # minute of silence reported as success.
+    #
+    # Counted from the engine's last answer, so that a server still sending text
+    # is not cut off; SESSION_DRAIN_MAX_SECONDS bounds the whole wait.
     SESSION_DRAIN_TIMEOUT_SECONDS = 5.0
+    SESSION_DRAIN_MAX_SECONDS = 30.0
 
-    # How long the drain waits after the engine's LAST post-"Done" transcript
-    # before calling the exchange finished. This exists because Kroko never
-    # closes the socket (see the module docstring): waiting for a close that
-    # will never come made every Kroko turn pay SESSION_DRAIN_TIMEOUT_SECONDS
-    # of dead air and be classified as an ending imposed on us.
+    # How long the drain waits after the engine's "Done!" and its last answer
+    # on a socket that stays open. The API closes it; an engine reached
+    # directly (Kroko) never does, and without this every such session would
+    # end in SESSION_DRAIN_TIMEOUT_SECONDS of dead air.
     #
-    # Why an idle period at all, rather than "the first post-Done transcript
-    # ends it": the engine emits one final per silence-delimited segment, so a
-    # single transcript is not proof it has finished flushing - a tail with
-    # two segments in it produces two finals back to back, and returning on
-    # the first would silently drop the second.
-    #
-    # Why 0.5s: this is a DECODE-TIME margin, not an endpointing margin. Post
-    # "Done" there is no more audio arriving, so the engine's trailing-silence
-    # rules cannot fire again and successive finals of one flush are separated
-    # only by how long the engine takes to decode them - back-to-back in
-    # practice. Do NOT raise this to match an endpointing threshold (the
-    # engine is configured with rule1 0.9s / rule2 0.3s trailing silence):
-    # those govern when a segment ENDS while audio is still flowing, which is
-    # what SEGMENT_SILENCE_SECONDS addresses, and copying 0.9s here would put
-    # nearly a second of dead air at the end of every turn for nothing.
-    #
-    # The idle timer only STARTS once a first post-Done transcript has
-    # arrived. A slow first final is therefore governed by
-    # SESSION_DRAIN_TIMEOUT_SECONDS, not cut off after 0.5s - which is why
-    # this can be tight without truncating a loaded engine.
-    #
-    # The trade-off is stated plainly because both directions are
-    # user-visible: too short drops a second final out of a two-segment flush
-    # (a lost sentence), too long is dead air at the end of every single turn
-    # in a voice conversation.
+    # Quiet alone ends nothing: a tail with two segments gives two finals, as
+    # far apart as the engine takes to decode the second. It once ran
+    # from the first of them, without "Done!", and cut the second off.
     POST_FINAL_IDLE_SECONDS = 0.5
 
     # Poll period of the drain loop. The drain has to notice two things: the
@@ -443,6 +437,12 @@ class VoxistSTTStream(RecognizeStream):
     # polite close on the clean path is bounded by this.
     CLOSE_TIMEOUT_SECONDS = 1.0
 
+    # Seconds of audio between two usage events.
+    USAGE_REPORT_SECONDS = 5.0
+
+    # How often _wait_to_redial looks at the input while it holds a dial.
+    REDIAL_POLL_SECONDS = 0.05
+
     def __init__(
         self,
         *,
@@ -462,10 +462,23 @@ class VoxistSTTStream(RecognizeStream):
             conn_options: LiveKit connection options
             enable_metrics: Whether to emit metrics events
         """
+        self._closing = False
+
+        # Before super().__init__, which starts the session: settings that are
+        # refused here must not leave one running. livekit resamples to the
+        # wire rate, with a filter, so the processor only cuts chunks.
+        self._audio_processor = AudioProcessor(
+            sample_rate=self.WIRE_SAMPLE_RATE,
+            chunk_duration_ms=config["chunk_duration_ms"],
+            stride_overlap_ms=config["stride_overlap_ms"],
+            target_sample_rate=self.WIRE_SAMPLE_RATE,
+            preserve_short_frames=config.get("preserve_short_frames", True),
+        )
+
         super().__init__(
             stt=stt,
             conn_options=conn_options,
-            sample_rate=config["sample_rate"],
+            sample_rate=self.WIRE_SAMPLE_RATE,
         )
 
         self._voxist_stt = stt
@@ -613,6 +626,26 @@ class VoxistSTTStream(RecognizeStream):
         self._dropped_frames = 0
         self._last_drop_log: float | None = None
 
+        # The server's close: (code, text) of the current attempt, and what it
+        # means for the next dial (see close_codes.py and _wait_to_redial).
+        self._server_close: tuple[int | None, str | None] | None = None
+        self._busy_in_a_row = 0
+        self._last_failure = ""
+        # The last failed attempt that sent speech got no answer for it. What
+        # earlier ones delivered must not hide that, should the input end
+        # before the next one.
+        self._last_speech_unanswered = False
+        # Per ATTEMPT: finals that carried text.
+        self._text_finals_this_attempt = 0
+        # Per ATTEMPT: the API's JSON end of session arrived after our Done.
+        self._api_sent_done = False
+        # Per ATTEMPT: the engine's clock against the caller's audio.
+        self._audio_clock = self._new_audio_clock()
+        # Seconds of the caller's audio not yet reported in a usage event.
+        self._unreported_seconds = 0.0
+        self._redial_at = 0.0
+        self._redial_needs_audio = False
+
         # Speaker labels (asr-all docs/contracts/speaker-labels/live-ws.md).
         # Off unless VoxistSTT(diarize=True); while off, none of this state is
         # read and the session is exactly what it was before labels existed.
@@ -631,15 +664,6 @@ class VoxistSTTStream(RecognizeStream):
         self._diarize_with_finals = False
         self._diarize_asked_at: float | None = None
         self._diarize_unanswered_warned = False
-
-        # Audio processor for format conversion and chunking
-        self._audio_processor = AudioProcessor(
-            sample_rate=config["sample_rate"],
-            chunk_duration_ms=config["chunk_duration_ms"],
-            stride_overlap_ms=config["stride_overlap_ms"],
-            target_sample_rate=self.WIRE_SAMPLE_RATE,  # Voxist expects 16kHz
-            preserve_short_frames=config.get("preserve_short_frames", True),
-        )
 
         logger.debug(
             f"Stream {self._session_id} created: "
@@ -674,9 +698,10 @@ class VoxistSTTStream(RecognizeStream):
                 one error event (recoverable=False) and terminates the
                 stream immediately instead of burning max_retry no-op
                 attempts while telling the caller "recoverable" each time.
-            AuthenticationError: The key was rejected even with a fresh
-                token. Deliberately NOT an APIError: retrying cannot fix a
-                revoked key, so it propagates immediately as the true cause.
+            AuthenticationError, InsufficientBalanceError, SessionRefusedError:
+                The key, the account, its credit or the request was refused.
+                Deliberately NOT APIErrors: retrying cannot fix them, so they
+                propagate immediately as the true cause.
         """
         if self._session_complete:
             # A previous attempt already finished the exchange; a late error
@@ -707,7 +732,10 @@ class VoxistSTTStream(RecognizeStream):
         self._last_progress_at = None
         self._last_final_at = None
         self._finals_count_this_attempt = 0
+        self._text_finals_this_attempt = 0
         self._last_text_transcript_at = None
+        self._api_sent_done = False
+        self._audio_clock = self._new_audio_clock()
         # Before the segment evidence is destroyed for the new socket, any
         # unfinalized TEXT it records becomes a sticky session fact - the
         # evidence dies with the attempt, the loss does not.
@@ -729,9 +757,48 @@ class VoxistSTTStream(RecognizeStream):
         self._diarize_with_finals = False
         self._diarize_asked_at = None
         self._diarize_unanswered_warned = False
+        self._server_close = None
 
         try:
+            await self._wait_to_redial()
             await self._run_attempt()
+        except (TranscriptLostError, APIConnectionError) as failure:
+            # A close after "Done" is judged by the gate. When the gate calls
+            # it a failure and the close was a refusal, the refusal is the
+            # cause to report. Before "Done", _closed_by_server did that.
+            refusal = (
+                final_error(*self._server_close)
+                if self._done_sent and self._server_close
+                else None
+            )
+            if refusal is not None:
+                raise refusal from failure
+            if isinstance(failure, TranscriptLostError):
+                raise
+            self._last_failure = str(failure)
+            if self._real_audio_this_attempt:
+                self._last_speech_unanswered = not (
+                    self._final_received_this_attempt
+                    or self._interim_received_this_attempt
+                    or self._engine_reported_empty_this_attempt
+                )
+            if not self._input_exhausted():
+                raise
+            # No attempt can send anything more, so the gate decides now. Until
+            # livekit-agents 1.9 its retry led there; since then it fails such
+            # a session without a verdict.
+            logger.debug(
+                f"Stream {self._session_id} failed after its input was used "
+                f"up: {failure}"
+            )
+            if self._real_audio_this_attempt:
+                # Judged before another _run clears what this attempt did: the
+                # finals of an earlier one must not hide that this turn is lost.
+                self._finish_session(
+                    self._outcome(concluded=False, detail=self._last_failure)
+                )
+            else:
+                await self._run()
         finally:
             # Structural backstop for END_OF_SPEECH. The gate emits it on
             # every verdict it renders, but an attempt can also end by
@@ -743,6 +810,109 @@ class VoxistSTTStream(RecognizeStream):
             # would hold that turn open forever. Idempotent, so the gate
             # having already emitted it costs nothing.
             self._terminate_speaking()
+            self._report_usage()
+
+    def _new_audio_clock(self) -> AudioClock:
+        return AudioClock(
+            sample_rate=self.WIRE_SAMPLE_RATE,
+            chunk_samples=self._audio_processor.chunk_samples,
+            advance_samples=self._audio_processor.advance_samples,
+        )
+
+    def _report_usage(self) -> None:
+        """Tell livekit how much of the caller's audio was used since last time."""
+        if not self._enable_metrics or self._unreported_seconds <= 0:
+            return
+        seconds, self._unreported_seconds = self._unreported_seconds, 0.0
+        self._event_ch.send_nowait(
+            SpeechEvent(
+                type=SpeechEventType.RECOGNITION_USAGE,
+                request_id=self._session_id,
+                recognition_usage=RecognitionUsage(audio_duration=seconds),
+            )
+        )
+
+    async def aclose(self) -> None:
+        """Close this stream at once."""
+        self._closing = True
+        await super().aclose()
+
+    def _input_exhausted(self) -> bool:
+        """The input ended and nothing but sentinels is left in it."""
+        return (
+            self._input_ch.closed
+            and self._probe_pending_input_only_sentinels() is True
+        )
+
+    async def _wait_to_redial(self) -> None:
+        """
+        Hold the next dial for as long as the last close asked for.
+
+        Audio stays queued meanwhile (bounded by the backlog cap in the send
+        loop). An input that ends with nothing left to send ends the wait.
+        """
+        while not self._input_exhausted():
+            pause = self._redial_at - time.monotonic()
+            # "is True": when the queue cannot be inspected, dial (see the
+            # tri-state note in _run_attempt).
+            if pause <= 0 and not (
+                self._redial_needs_audio
+                and self._probe_pending_input_only_sentinels() is True
+            ):
+                break
+            await asyncio.sleep(self.REDIAL_POLL_SECONDS)
+        self._redial_needs_audio = False
+
+    def _closed_by_server(self, code: int | None, reason: str | None) -> Exception:
+        """
+        The exception for a server that closed before the input ended, and
+        the conditions for the next dial.
+        """
+        error = final_error(code, reason)
+        if error is not None:
+            return error
+
+        message = retry_message(code, reason)
+        if not is_busy(code, reason):
+            self._busy_in_a_row = 0
+            self._redial_needs_audio = code == IDLE
+            return APIConnectionError(message)
+
+        # A connection that worked ends the row. Its age counts from the dial,
+        # not from the pause before it; without a socket there was none.
+        worked = (
+            self._final_received_this_attempt
+            or self._interim_received_this_attempt
+            or (
+                self._ws is not None
+                and time.monotonic() - self._attempt_started_at
+                > self._conn_options.timeout
+            )
+        )
+        self._busy_in_a_row = 1 if worked else self._busy_in_a_row + 1
+        # Spread out, so that streams refused together do not return together.
+        self._redial_at = time.monotonic() + redial_pause(
+            code, reason, self._busy_in_a_row
+        ) * random.uniform(1.0, 1.25)
+        # Counted here as well: livekit-agents 1.8.8 starts its count again
+        # after an attempt longer than the connect timeout, and the pause is
+        # part of the attempt, so it would dial a busy server forever.
+        return APIConnectionError(
+            message, retryable=self._busy_in_a_row <= self._conn_options.max_retry
+        )
+
+    @staticmethod
+    def _send_hit_a_closed_socket(
+        exc: BaseException, ws: aiohttp.ClientWebSocketResponse
+    ) -> bool:
+        """Whether a send task failed on a dead socket, not on a silent one."""
+        cause = exc.__cause__
+        return isinstance(exc, APIConnectionError) and (
+            ws.closed
+            # TimeoutError is an OSError since Python 3.11
+            or isinstance(cause, (aiohttp.ClientError, OSError))
+            and not isinstance(cause, asyncio.TimeoutError)
+        )
 
     async def _run_attempt(self) -> None:
         """
@@ -778,10 +948,12 @@ class VoxistSTTStream(RecognizeStream):
         # Dialing instead costs one socket (and possibly a zero-duration
         # billing event); it cannot lose audio and cannot invent an outcome,
         # because whatever happens on that socket is judged by the gate.
-        input_exhausted = (
-            self._input_ch.closed
-            and self._probe_pending_input_only_sentinels() is True
-        )
+        input_exhausted = self._input_exhausted()
+
+        if self._closing:
+            # aclose() cancelled an earlier attempt just as its time limit
+            # struck, and it failed with that instead (Python 3.10, _wait.py).
+            raise asyncio.CancelledError
 
         if input_exhausted and not self._audio_consumed:
             # No audio carrying signal ever entered this session (end_input()
@@ -817,16 +989,24 @@ class VoxistSTTStream(RecognizeStream):
                 f"Stream {self._session_id} retry found the input already "
                 "consumed by a previous attempt; completing without dialing"
             )
-            self._finish_session(
-                self._outcome(
-                    concluded=False,
-                    detail=(
-                        "the session's audio was consumed by an attempt that "
-                        "failed before delivering it, and streamed audio "
-                        "cannot be replayed"
-                    ),
-                )
+            outcome = self._outcome(
+                concluded=False,
+                detail=(
+                    "the session's audio was consumed by an attempt that "
+                    "failed before delivering it, and streamed audio "
+                    "cannot be replayed"
+                    + (
+                        f" (last error: {self._last_failure})"
+                        if self._last_failure
+                        else ""
+                    )
+                ),
             )
+            if self._last_speech_unanswered:
+                outcome = replace(
+                    outcome, delivered_final=False, delivered_interim=False
+                )
+            self._finish_session(outcome)
             return
 
         try:
@@ -839,6 +1019,8 @@ class VoxistSTTStream(RecognizeStream):
             else:
                 ws = await self._voxist_stt._dial(self._language)
         except VoxistConnectionError as e:
+            if e.close_code is not None:
+                raise self._closed_by_server(e.close_code, e.close_reason) from e
             raise APIConnectionError(str(e)) from e
 
         self._ws = ws
@@ -874,6 +1056,16 @@ class VoxistSTTStream(RecognizeStream):
             if send_task in done:
                 exc = send_task.exception()
                 if exc is not None:
+                    # A write to a closed socket fails because the server
+                    # closed first. The close says why, so give it a moment to
+                    # be read, but not on a stalled connection: nothing is
+                    # coming there.
+                    if self._send_hit_a_closed_socket(exc, ws):
+                        await asyncio.wait(
+                            {recv_task}, timeout=self.CLOSE_TIMEOUT_SECONDS
+                        )
+                        if self._server_close and self._server_close[1] is not None:
+                            raise self._closed_by_server(*self._server_close) from exc
                     raise exc
 
                 # Input delivered and "Done" written. The trailing finals are
@@ -907,8 +1099,8 @@ class VoxistSTTStream(RecognizeStream):
                     # flowing: an interruption, not a completion. Before this
                     # was classified explicitly, a mid-call close truncated
                     # the transcript silently and reported success.
-                    raise APIConnectionError(
-                        "server closed the connection before end of input"
+                    raise self._closed_by_server(
+                        *(self._server_close or (None, None))
                     )
 
             # The socket closed after "Done": one of the two acceptable
@@ -924,7 +1116,8 @@ class VoxistSTTStream(RecognizeStream):
                     concluded=True,
                     detail=(
                         "the server closed the socket after Done without "
-                        "sending a transcript"
+                        "sending a transcript "
+                        f"({why_closed(*(self._server_close or (None, None)))})"
                     ),
                 )
             )
@@ -972,7 +1165,7 @@ class VoxistSTTStream(RecognizeStream):
                         if transport is not None:
                             transport.abort()
                     try:
-                        await asyncio.wait_for(
+                        await wait_for(
                             ws.close(), timeout=self.CLOSE_TIMEOUT_SECONDS
                         )
                     except asyncio.CancelledError:
@@ -987,32 +1180,24 @@ class VoxistSTTStream(RecognizeStream):
         self, recv_task: asyncio.Task
     ) -> _SessionOutcome | None:
         """
-        Wait out the post-"Done" exchange, accepting either terminator.
+        Wait out the post-"Done" exchange.
 
         Returns None when the SERVER closed the socket - the caller falls
         through to its shared end-of-exchange handling, which must still
         inspect the receive task's exception. Otherwise returns the outcome
         for the gate to judge.
 
-        Two terminators, because the engines differ and only one of them ever
-        closes (see the module docstring):
+        What ends it, whichever comes first:
 
-        1. the socket closes - legacy Banafo, and the only ending the plugin
-           used to recognise;
-        2. the engine returns a transcript after "Done" and then goes quiet
-           for POST_FINAL_IDLE_SECONDS - Kroko, which never closes. Treating
-           this as an interruption (which is what waiting for a close that
-           never comes amounts to) put SESSION_DRAIN_TIMEOUT_SECONDS of dead
-           air at the end of EVERY Kroko turn and then reported the healthy
-           session as "the ending was imposed on us", warning about a
-           trailing transcript that was never missing. The API's own
-           reference client converges the two engines the same way
-           (asr-all/kroko/bench/asr_bench.py:79).
+        1. the socket closes - the API does so right after its last result;
+        2. the API's JSON "done", sent just before that close;
+        3. the engine's "Done!" on a socket that stays open, once a final has
+           come after our Done and POST_FINAL_IDLE_SECONDS have been quiet;
+        4. SESSION_DRAIN_TIMEOUT_SECONDS without an answer, or
+           SESSION_DRAIN_MAX_SECONDS in all.
 
-        The idle period, not the first frame, is what ends case 2: the engine
-        emits one final per silence-delimited segment, so a tail holding two
-        segments produces two finals and returning on the first would drop the
-        second silently.
+        A final alone does not: the engine emits one per silence-delimited
+        segment, and the next one takes as long as its decoding does.
 
         A transcript that arrived BEFORE "Done" does not end the drain: it
         says the engine was working earlier, not that it has finished
@@ -1051,6 +1236,7 @@ class VoxistSTTStream(RecognizeStream):
         # full backstop and reported concluded=False on a final it had
         # actually delivered. A counter cannot alias.
         finals_before_done = self._finals_count_this_attempt
+        text_finals_before_done = self._text_finals_this_attempt
         # With speaker labels on, the API holds a final until its labels are
         # known, and "Done!" behind the last of them, each at most
         # DIARIZE_LABEL_WAIT_SECONDS: the backstop grows by that much.
@@ -1060,57 +1246,50 @@ class VoxistSTTStream(RecognizeStream):
             now = time.monotonic()
             # Recomputed each pass: the "on" can land after Done (the answer
             # takes up to 2.5 s), and a short session then needs the wait too.
-            deadline = drain_started + self.SESSION_DRAIN_TIMEOUT_SECONDS
+            backstop = self.SESSION_DRAIN_TIMEOUT_SECONDS
             if self._labels_on:
-                deadline += DIARIZE_LABEL_WAIT_SECONDS
-            # Read once per pass: the receive task can update these between
-            # the tests below.
-            last_transcript_at = self._last_final_at
+                backstop += DIARIZE_LABEL_WAIT_SECONDS
+            # The server is still working while text keeps coming, so the wait
+            # counts from its last answer. Bounded all the same. Empty finals
+            # are no answer: the engine can send them without end, and before
+            # the one that has the text.
+            last_answer_at = max(
+                drain_started, self._last_text_transcript_at or drain_started
+            )
+            deadline = min(
+                last_answer_at + backstop,
+                drain_started + self.SESSION_DRAIN_MAX_SECONDS,
+            )
             answered_after_done = (
                 self._finals_count_this_attempt > finals_before_done
             )
-            if self._labels_on:
-                # The contract's end of a labelled session: the last finals,
-                # their labels, THEN "Done!". The idle margin below is not a
-                # terminator here - a held final can come later than it
-                # (the plugin's old 0.5 s stop would cut the last labels) -
-                # so "Done!" is waited for, then POST_FINAL_IDLE_SECONDS of
-                # quiet after the latest of "Done!", the last final and the
-                # last text-bearing partial. Not "Done!" alone: an ack that
-                # outran the engine's decode on a loaded pod has cut a final
-                # before (see the backstop below), and the API closing right
-                # after "done" makes the margin free in practice.
-                acked_at = self._engine_acked_done_at
-                if acked_at is not None and now - max(
-                    acked_at,
-                    last_transcript_at or acked_at,
-                    self._last_text_transcript_at or acked_at,
-                ) >= self.POST_FINAL_IDLE_SECONDS:
-                    return self._outcome(
-                        concluded=True,
-                        detail=(
-                            "the API sent Done! after its last labelled "
-                            "finals without closing the socket"
-                        ),
-                    )
-            elif answered_after_done and last_transcript_at is not None:
-                # ONE idle margin, for every turn. A shortened margin for
-                # acked turns was tried and re-opened the two-final tail
-                # drop: the ack is a trivial echo that can land ahead of
-                # decode on a loaded pod, and 0.2s of quiet between two flush
-                # finals separated by decode time is not enough. The ack's
-                # only remaining drain role is classifying the backstop
-                # below; the margin does not vary.
-                if now - last_transcript_at >= self.POST_FINAL_IDLE_SECONDS:
-                    return self._outcome(
-                        concluded=True,
-                        detail=(
-                            "the engine returned its result after Done and "
-                            "then stayed quiet for "
-                            f"{self.POST_FINAL_IDLE_SECONDS}s without closing "
-                            "the socket"
-                        ),
-                    )
+            text_after_done = self._text_finals_this_attempt > text_finals_before_done
+            # The API's own end of session, sent behind the last final and its
+            # labels. It closes right after, so this only saves the wait for a
+            # close that is slow to come.
+            if self._api_sent_done:
+                return self._outcome(
+                    concluded=True,
+                    detail="the API ended the session after its last result",
+                )
+            # The engine's "Done!" is weaker: it has been seen to outrun the
+            # decode on a loaded server. So it ends the session only together
+            # with a final with text after our Done (or labels, which come
+            # before it) and POST_FINAL_IDLE_SECONDS of quiet. That quiet alone
+            # does not: the next final can be longer in coming.
+            acked_at = self._engine_acked_done_at
+            if (
+                acked_at is not None
+                and (text_after_done or self._labels_on)
+                and now - max(acked_at, last_answer_at) >= self.POST_FINAL_IDLE_SECONDS
+            ):
+                return self._outcome(
+                    concluded=True,
+                    detail=(
+                        "the server sent Done! after its last result without "
+                        "closing the socket"
+                    ),
+                )
             if now >= deadline:
                 # An answer that arrived but had not yet gone quiet for the
                 # idle margin still CONCLUDED the exchange - the engine did
@@ -1123,11 +1302,8 @@ class VoxistSTTStream(RecognizeStream):
                     return self._outcome(
                         concluded=True,
                         detail=(
-                            "the engine returned its result after Done but "
-                            "had not gone quiet for "
-                            f"{self.POST_FINAL_IDLE_SECONDS}s when the "
-                            f"{self.SESSION_DRAIN_TIMEOUT_SECONDS}s drain "
-                            "bound expired"
+                            "the engine returned its result after Done, then "
+                            "neither sent Done! nor closed the socket"
                         ),
                     )
                 # Quiet means no TEXT. The engine's empty-cadence pairs can
@@ -1184,7 +1360,7 @@ class VoxistSTTStream(RecognizeStream):
                     detail=(
                         "the server sent no transcript after Done and did "
                         "not close the socket within "
-                        f"{self.SESSION_DRAIN_TIMEOUT_SECONDS}s"
+                        f"{now - drain_started:.0f}s"
                     ),
                 )
 
@@ -1231,8 +1407,7 @@ class VoxistSTTStream(RecognizeStream):
         """
         Text this session is KNOWN to have lost, from either route.
 
-        Readable text: seen minus anything delivered (_speaking implies the
-        session latch, so the latch alone carries "seen"). Unreadable text:
+        Readable text: seen minus anything delivered. Unreadable text:
         lost by definition the moment it was seen - delivery flags cannot
         excuse content nobody could decode.
 
@@ -1265,10 +1440,10 @@ class VoxistSTTStream(RecognizeStream):
         - A FINAL arrived on this socket (_last_final_at). A partial is not a
           finalization; an engine that opened a segment and died has rendered
           no verdict.
-        - Nothing the engine sent carried text (_speaking, latched by
-          _process_result on the first text-bearing transcript and cleared per
-          attempt by _run's finally). Text the engine produced but the plugin
-          failed to deliver is LOSS, not an empty report.
+        - Nothing the engine sent carried text (_last_text_transcript_at,
+          stamped by _process_result, cleared per attempt). Text the engine
+          produced but the plugin failed to deliver is LOSS, not an empty
+          report.
 
         There is deliberately NO comparison against when "Done" was written.
         An earlier version required _last_final_at >= _done_sent_at, and that
@@ -1318,7 +1493,7 @@ class VoxistSTTStream(RecognizeStream):
         This property states only "the engine's answer read as empty"; the
         gate decides whether that emptiness may be believed.
         """
-        if self._last_final_at is None or self._speaking:
+        if self._last_final_at is None or self._last_text_transcript_at is not None:
             return False
         unanswered_limit = int(
             self.EMPTY_VERDICT_MAX_UNANSWERED_SECONDS
@@ -1787,7 +1962,12 @@ class VoxistSTTStream(RecognizeStream):
                 self._note_frame_duration(_frame_seconds(data))
                 if self._backlog_exceeds_the_bound():
                     self._note_dropped_frame()
+                    self._audio_clock.skipped(data.samples_per_channel)
                     continue
+
+                self._unreported_seconds += _frame_seconds(data)
+                if self._unreported_seconds >= self.USAGE_REPORT_SECONDS:
+                    self._report_usage()
 
                 frame_bytes = bytes(data.data)
                 # Sliced, not rejected. The processor raises a bare ValueError
@@ -2146,8 +2326,8 @@ class VoxistSTTStream(RecognizeStream):
         reading: no evidence of loss.
 
         Coherence with the empty-result exemption is by construction, not by
-        coordination: a text partial also latches _speaking, and the exemption
-        requires `not _speaking`, so no session can take both the "engine
+        coordination: a text partial also stamps _last_text_transcript_at, and
+        the exemption requires that to be None, so no session can take both the "engine
         found nothing" path and this "text went unfinalized" warning.
         """
         if self._open_segment is None:
@@ -2197,6 +2377,17 @@ class VoxistSTTStream(RecognizeStream):
                 truncate the final that was still coming.
         """
         now = time.monotonic()
+        if now - self._attempt_started_at > self._conn_options.timeout:
+            # A connection that lasted and still answers ends the count of
+            # failures in a row, also while nobody speaks. Only a transcript
+            # with text did in livekit-agents 1.9. One that dies sooner still
+            # counts, or an engine that keeps crashing would be dialed forever.
+            # The method (1.9) also tells an adapter around this stream.
+            mark = getattr(self, "_mark_provider_progress", None)
+            if callable(mark):
+                mark()
+            else:
+                self._num_retries = 0
         self._bytes_sent_since_progress = 0
         self._last_progress_at = now
         if is_final:
@@ -2427,7 +2618,7 @@ class VoxistSTTStream(RecognizeStream):
             APIConnectionError: If the send stalls past SEND_TIMEOUT_SECONDS.
         """
         try:
-            await asyncio.wait_for(coro, timeout=self.SEND_TIMEOUT_SECONDS)
+            await wait_for(coro, timeout=self.SEND_TIMEOUT_SECONDS)
         # TimeoutError MUST be handled before OSError: on Python 3.11+
         # asyncio.TimeoutError is builtins.TimeoutError, an OSError subclass,
         # so the ordering decides which branch a stall takes.
@@ -2548,6 +2739,7 @@ class VoxistSTTStream(RecognizeStream):
         await self._send_with_timeout(
             self._ws.send_bytes(audio_bytes), "audio chunk"
         )
+        self._audio_clock.sent(len(audio_int16), caller_audio=caller_audio)
         if caller_audio:
             # Counted only once the send has actually completed: the bound
             # is about audio the server has received, not audio we queued.
@@ -2563,7 +2755,13 @@ class VoxistSTTStream(RecognizeStream):
         post-Done drain in _run.
         """
         assert self._ws is not None
-        async for msg in self._ws:
+        while True:
+            # receive(), not "async for": iterating hides the close message,
+            # the only place where the server's text can be read.
+            msg = await self._ws.receive()
+            if is_close(msg):
+                self._server_close = close_of(msg, self._ws)
+                break
             # NOTE: the stall budget is deliberately NOT reset here. Arriving
             # frames are classified first, and only an engine transcript
             # counts as progress - see _note_engine_progress.
@@ -2600,18 +2798,19 @@ class VoxistSTTStream(RecognizeStream):
                     else:
                         logger.debug(
                             f"Stream {self._session_id} ignoring a "
-                            f"Done-prefixed frame before Done was sent: "
-                            f"{msg.data[:40]!r}"
+                            f"Done-prefixed frame before Done was sent "
+                            f"({len(msg.data)} characters)"
                         )
                     continue
                 try:
                     data = json.loads(msg.data)
-                except json.JSONDecodeError:
+                except json.JSONDecodeError as e:
+                    # Size and position only: a truncated transcript is
+                    # invalid JSON too, and what the caller said never goes
+                    # to a log. e.msg is the parser's own fixed text.
                     logger.error(
-                        f"Stream {self._session_id} invalid JSON received"
-                    )
-                    logger.debug(
-                        f"Stream {self._session_id} invalid JSON: {msg.data[:80]}"
+                        f"Stream {self._session_id} invalid JSON received "
+                        f"({len(msg.data)} characters): {e.msg} at {e.pos}"
                     )
                     continue
                 await self._process_result(data)
@@ -2619,7 +2818,8 @@ class VoxistSTTStream(RecognizeStream):
                 raise APIConnectionError("WebSocket connection error occurred")
 
         logger.debug(
-            f"Stream {self._session_id} server closed the socket"
+            f"Stream {self._session_id} server closed the socket "
+            f"({describe_close(*self._server_close)})"
         )
 
     @property
@@ -2728,15 +2928,13 @@ class VoxistSTTStream(RecognizeStream):
         """
         What turns a label time into the stream's time.
 
-        The API gives seconds of audio since THIS socket's engine began.
+        The API gives seconds of audio since THIS socket's engine began;
+        _audio_clock turns them into seconds of the caller's audio.
         livekit's start_time_offset is the offset a provider's connection
         times take, and livekit moves it itself when a retry opens a new
         connection (by wall clock: 1.8.8 adds the time since the last
         attempt, later releases anchor it on the first frame the attempt
-        reads), so it is all this needs. The engine's clock also counts the
-        silence a mid-session flush() puts on the wire (flush_silence_seconds
-        each), so after flushes label times run ahead of the caller's own
-        audio by that much.
+        reads), so it is all this needs.
         """
         offset = getattr(self, "start_time_offset", 0.0)
         if not isinstance(offset, (int, float)) or isinstance(offset, bool):
@@ -2839,7 +3037,7 @@ class VoxistSTTStream(RecognizeStream):
         if not isinstance(data, dict):
             logger.debug(
                 f"Stream {self._session_id} ignoring non-object frame: "
-                f"{str(data)[:80]}"
+                f"{type(data).__name__}"
             )
             return
 
@@ -2878,6 +3076,7 @@ class VoxistSTTStream(RecognizeStream):
             # The API's JSON end of session, right behind the engine's
             # "Done!" (which the receive loop already handled). Not a
             # transcript and not unknown.
+            self._api_sent_done = self._done_sent
             logger.debug(f"Stream {self._session_id} API sent done")
             return
         is_transcript = msg_type in ("partial", "final")
@@ -2961,7 +3160,9 @@ class VoxistSTTStream(RecognizeStream):
         # Interim results (partial transcription)
         if msg_type == "partial":
             if text and self._config["interim_results"]:
-                logger.debug(f"Stream {self._session_id} interim: {text[:50]}")
+                logger.debug(
+                    f"Stream {self._session_id} interim: {len(text)} characters"
+                )
 
                 # Set only when the event actually reaches the caller: the
                 # drain taxonomy uses this flag to decide that "the text was
@@ -2984,10 +3185,15 @@ class VoxistSTTStream(RecognizeStream):
         # Final results (confirmed transcription)
         elif msg_type == "final":
             if text:
-                logger.info(f"Stream {self._session_id} final: {text[:100]}")
+                # The length, never the words: they can be a phone number or
+                # an e-mail address (CWE-532).
+                logger.info(
+                    f"Stream {self._session_id} final: {len(text)} characters"
+                )
 
                 self._final_received = True
                 self._final_received_this_attempt = True
+                self._text_finals_this_attempt += 1
                 confidence = self._extract_confidence(data)
                 turns = self._speaker_turns(data)
                 if turns is None:
@@ -3014,6 +3220,7 @@ class VoxistSTTStream(RecognizeStream):
                         "speaker turn(s)"
                     )
                     offset = self._label_time_offset()
+                    clock = self._audio_clock.caller_seconds
                     for turn in turns:
                         self._event_ch.send_nowait(
                             SpeechEvent(
@@ -3026,12 +3233,12 @@ class VoxistSTTStream(RecognizeStream):
                                         confidence=confidence,
                                         speaker_id=turn.speaker,
                                         start_time=(
-                                            turn.start + offset
+                                            clock(turn.start) + offset
                                             if turn.start is not None
                                             else 0.0
                                         ),
                                         end_time=(
-                                            turn.end + offset
+                                            clock(turn.end) + offset
                                             if turn.end is not None
                                             else 0.0
                                         ),
@@ -3039,9 +3246,11 @@ class VoxistSTTStream(RecognizeStream):
                                 ],
                             )
                         )
-                # END_OF_SPEECH is NOT emitted here: the engine sends one
-                # final per segment during continuous speech. It is emitted
-                # when the session completes (see _run).
+                # The engine finalizes on a silence, so this is the end of
+                # speech as far as it can tell, and turn_detection="stt" waits
+                # for exactly this event. Not on an empty final: those are
+                # cadence, and one can arrive while somebody is speaking.
+                self._terminate_speaking()
 
         # Server-reported error
         elif msg_type == "error":

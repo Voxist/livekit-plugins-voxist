@@ -17,6 +17,16 @@ import aiohttp
 from livekit.agents.stt import STT, STTCapabilities
 from livekit.agents.types import NOT_GIVEN, APIConnectOptions, NotGivenOr
 
+from ._wait import wait_for
+from .close_codes import (
+    FINAL_ERRORS,
+    can_be_lifted,
+    close_of,
+    final_error,
+    is_close,
+    read_close,
+    retry_message,
+)
 from .connection import VoxistDialer
 from .exceptions import (
     AuthenticationError,
@@ -213,7 +223,9 @@ class VoxistSTT(STT):
         Args:
             api_key: Voxist API key (or use VOXIST_API_KEY env var)
             language: Language code (fr, en, de, it, es, nl, pt, sv, fr-medical)
-            sample_rate: Audio sample rate in Hz (default: 16000)
+            sample_rate: No effect on the audio: LiveKit resamples frames of
+                any rate to the 16 kHz the API takes. Kept so that existing
+                calls still work.
             base_url: WebSocket endpoint URL
             interim_results: Enable partial transcription results
             connection_pool_size: Accepted for backwards compatibility and
@@ -387,6 +399,12 @@ class VoxistSTT(STT):
         if chunk_duration_ms < 50 or chunk_duration_ms > 500:
             raise ConfigurationError(
                 f"chunk_duration_ms must be 50-500ms, got {chunk_duration_ms}"
+            )
+
+        if not 0 <= stride_overlap_ms < chunk_duration_ms:
+            raise ConfigurationError(
+                f"stride_overlap_ms must be 0 to {chunk_duration_ms - 1}ms "
+                f"(less than chunk_duration_ms), got {stride_overlap_ms}"
             )
 
         # No silent lies about dead parameters: both are accepted only for
@@ -579,10 +597,14 @@ class VoxistSTT(STT):
 
         The distinction that matters ([2]):
 
-        - CREDENTIAL REJECTED (AuthenticationError): the gateway looked at
-          the key and said no. Re-probing cannot change that answer, and
-          hammering a rejected key is exactly how a key gets banned. Sticky
-          for the instance's lifetime - fix the key and build a new plugin.
+        - REFUSED (FINAL_ERRORS: the key, medical transcription, or the
+          request itself): the gateway looked and said no. Re-probing cannot
+          change that answer, and hammering a rejected key is exactly how a
+          key gets banned. Sticky for the instance's lifetime - fix the cause
+          and build a new plugin.
+        - REFUSED FOR NOW (can_be_lifted: no credit left, account suspended):
+          topping up changes the answer without a new key, so it may be asked
+          again after the cooldown.
         - TRANSIENT TRANSPORT FAILURE (everything else: our ConnectionError
           from a refused/reset dial, a TimeoutError, a proxy hiccup, an
           unexpected error): the deployment may well be reachable a moment
@@ -602,8 +624,8 @@ class VoxistSTT(STT):
         current: BaseException | None = exc
         while current is not None and id(current) not in seen:
             seen.add(id(current))
-            if isinstance(current, AuthenticationError):
-                return True
+            if isinstance(current, FINAL_ERRORS):
+                return not can_be_lifted(current)
             current = current.__cause__
         return False
 
@@ -975,26 +997,33 @@ class VoxistSTT(STT):
         if config:
             try:
                 await ws.send_str(json.dumps({"config": config}))
+            except asyncio.CancelledError:
+                # Nobody else knows this socket yet, so nobody else can close
+                # it, and a cancelled task cannot wait for a polite close.
+                self._abort_probe_transport(ws)
+                raise
             except Exception as e:
-                # Defensive only: aiohttp sets close_code once the close frame
-                # has been READ, which a failed send_str does not do, so this
-                # is usually None here and the stream's receive path is what
-                # classifies a 1008. If the code is known, 1008 is the same
-                # permanent answer the readiness probe maps to
-                # AuthenticationError, not a retryable transport blip.
-                code = ws.close_code
-                with contextlib.suppress(Exception):
-                    await ws.close()
-                if code == 1008:
-                    raise AuthenticationError(
-                        "The gateway closed the socket with 1008 before the "
-                        "config message (hotwords, speaker labels) could be "
-                        "sent: the credential or the account was refused at "
-                        "the application layer."
-                    ) from e
-                raise VoxistConnectionError(
+                # Usually the server closed first and said why; nobody reads
+                # this socket yet, so the close is still waiting on it.
+                try:
+                    code, reason = await read_close(
+                        ws, timeout=self.READINESS_APPLICATION_GRACE_SECONDS
+                    )
+                    with contextlib.suppress(Exception):
+                        await ws.close()
+                except asyncio.CancelledError:
+                    self._abort_probe_transport(ws)
+                    raise
+                error = final_error(code, reason)
+                if error is not None:
+                    raise error from e
+                failure = VoxistConnectionError(
                     f"Sending the config message failed: {e}"
-                ) from e
+                    if code is None
+                    else retry_message(code, reason)
+                )
+                failure.close_code, failure.close_reason = code, reason
+                raise failure from e
         return ws
 
     async def _initialize_pool(self) -> None:
@@ -1138,7 +1167,7 @@ class VoxistSTT(STT):
             language = self._config["language"]
             assert isinstance(language, str)  # validated in __init__
             try:
-                ws = await asyncio.wait_for(
+                ws = await wait_for(
                     dialer.dial(language, 16000), timeout=timeout
                 )
             except asyncio.CancelledError:
@@ -1182,9 +1211,8 @@ class VoxistSTT(STT):
 
         Why this exists: aiohttp's ws_connect returns as soon as the 101
         arrives, so a gateway that upgrades and THEN refuses at the
-        application layer - close code 1008, the documented answer for an
-        invalid or expired app-level credential and for an exhausted wallet
-        balance (see InsufficientBalanceError) - satisfied the old probe
+        application layer - a revoked key, an account without credit, a
+        refused request (see close_codes.py) - satisfied the old probe
         completely. Readiness reported True, __aenter__ succeeded, and every
         real stream then died with "server closed the connection before end of
         input" after burning the whole retry budget. The handshake and the
@@ -1206,13 +1234,15 @@ class VoxistSTT(STT):
         application layer, not just the HTTP upgrade, is talking to us.
 
         Raises:
-            AuthenticationError: closed with 1008 - the credential or the
-                account was refused. Permanent by classification, so readiness
-                stays failed instead of re-probing a refused key.
-            ConnectionError: closed with any other code, or the socket errored.
+            AuthenticationError, InsufficientBalanceError, SessionRefusedError:
+                closed with a code that says the key, the account or the
+                request is refused. Whether readiness may look again is
+                decided by _failure_is_permanent.
+            ConnectionError: closed for any other reason, a busy server and
+                the account's connection limit included, or the socket errored.
         """
         try:
-            msg = await asyncio.wait_for(
+            msg = await wait_for(
                 ws.receive(),
                 timeout=self.READINESS_APPLICATION_GRACE_SECONDS,
             )
@@ -1227,34 +1257,17 @@ class VoxistSTT(STT):
                 f"WebSocket upgrade: {msg.data!r}"
             )
 
-        if msg.type not in (
-            aiohttp.WSMsgType.CLOSE,
-            aiohttp.WSMsgType.CLOSING,
-            aiohttp.WSMsgType.CLOSED,
-        ):
+        if not is_close(msg):
             # A real frame: the application layer answered.
             return
 
-        code = msg.data if isinstance(msg.data, int) else ws.close_code
-        reason = msg.extra if isinstance(msg.extra, str) else ""
-        if code == 1008:
-            # 1008 is the gateway's application-layer refusal, and both of its
-            # documented meanings - a rejected/expired app credential and an
-            # exhausted balance - are answers no re-probe can change. Mapping
-            # it to AuthenticationError makes it permanent for this instance
-            # (see _failure_is_permanent), which is the same contract a
-            # rejected API key gets: fix the account, build a new plugin.
-            raise AuthenticationError(
-                "The gateway accepted the WebSocket upgrade and then closed "
-                f"it with 1008 ({reason!r}): the credential or the account "
-                "was refused at the application layer - an invalid or expired "
-                "app credential, or an exhausted wallet balance. Every stream "
-                "would fail the same way, and re-probing cannot change it."
-            )
+        code, reason = close_of(msg, ws)
+        error = final_error(code, reason)
+        if error is not None:
+            raise error
         raise VoxistConnectionError(
-            "The gateway closed the readiness probe immediately after the "
-            f"WebSocket upgrade (close code {code}, reason {reason!r}): the "
-            "handshake succeeded but the session did not."
+            "The readiness probe was closed right after connecting: "
+            f"{retry_message(code, reason)}"
         )
 
     @staticmethod
@@ -1294,7 +1307,7 @@ class VoxistSTT(STT):
         while closing must not turn a proven deployment into a failed one.
         """
         try:
-            await asyncio.wait_for(
+            await wait_for(
                 ws.close(), timeout=self.READINESS_CLOSE_TIMEOUT_SECONDS
             )
         except asyncio.CancelledError:
@@ -1669,30 +1682,31 @@ class VoxistSTT(STT):
             # records a fresh error through _record_init_failure.
             self._init_error = None
 
-        if self._init_state == InitializationState.NOT_STARTED:
-            # No background task, initialize on demand
-            try:
-                await asyncio.wait_for(self._initialize_pool(), timeout=timeout)
-                # _initialize_pool records its own outcome and swallows
-                # non-auth errors (streams may still succeed on demand), so
-                # the state - not the absence of an exception - is the result.
-            except asyncio.TimeoutError:
-                self._record_init_failure(
-                    asyncio.TimeoutError(
-                        f"Initialization timed out after {timeout}s"
-                    )
-                )
-                return False
-            except Exception as e:
-                self._record_init_failure(e)
-                return False
-        elif (
+        if self._init_state not in (
+            InitializationState.COMPLETED,
+            InitializationState.FAILED,
+        ) and (
+            self._init_task is None
+            or self._init_task.done()
+            or self._init_task.get_loop() is not asyncio.get_running_loop()
+        ):
+            # Unfinished and nothing here is working on it: never started, or
+            # it ended with the event loop it ran on. A task, like the one the
+            # constructor starts, and not a plain await: a caller that is
+            # cancelled must not leave nothing running. One still running
+            # after an earlier timeout is waited for again instead, since
+            # cancelling it would cancel whoever else waits for it.
+            self._init_state = InitializationState.RUNNING
+            self._init_task = asyncio.create_task(self._initialize_pool())
+            self._init_task.add_done_callback(self._retrieve_init_exception)
+
+        if (
             self._init_state != InitializationState.COMPLETED
             and self._init_task is not None
         ):
             # Wait for background task
             try:
-                await asyncio.wait_for(
+                await wait_for(
                     asyncio.shield(self._init_task),
                     timeout=timeout
                 )

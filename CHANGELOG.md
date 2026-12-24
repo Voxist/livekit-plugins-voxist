@@ -5,10 +5,63 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/) (pre-1.0: a minor
 bump may change behaviour).
 
-## [Unreleased]
+## [0.13.0] - 2026-12-24
+
+### Security
+
+- What the caller said no longer reaches this plugin's logs. The first 100
+  characters of each final were written at INFO, and the start of interims and
+  of frames the plugin could not read at DEBUG; a transcript can hold a phone
+  number or an e-mail address. These lines now give a length or a type only.
+  0.12.0 and earlier are affected (0.9.0 also wrote the start of every server
+  message at INFO). Until you upgrade, set the `livekit.plugins.voxist` logger
+  to WARNING **after** importing the plugin: the import resets its level.
+  livekit-agents has its own logger, `livekit.agents`, which still writes full
+  transcripts at DEBUG.
+
+### Added
+
+- `SessionRefusedError` (package root): the API refused the request itself, for
+  example an unsupported language or sample rate. The message quotes the API's
+  text.
+- `metrics_collected` events: the STT reports the duration of the audio pushed
+  to it about every 5 s and at the end of a stream. `enable_metrics` existed and
+  did nothing; `enable_metrics=False` switches the events off. They travel
+  through the stream as `RECOGNITION_USAGE` events, which have no
+  `alternatives`: code that iterates a stream has to check `event.type` first.
 
 ### Changed
 
+- `END_OF_SPEECH` now follows each final transcript instead of coming only at the
+  end of the stream; the next text sends `START_OF_SPEECH` again. Without it, an
+  `AgentSession` with `turn_detection="stt"` did not answer until the stream
+  ended. In that mode an agent may now answer too early when someone pauses
+  mid-sentence; the README says how to switch that off. Other turn detection
+  modes ignore the event.
+- LiveKit's resampler, which filters, now converts every input to 16 kHz.
+  `sample_rate` is accepted and has no effect. With `sample_rate=48000`, for
+  example, sound above 8 kHz used to fold back into the speech.
+- The plugin now reads why the API closed a connection, says so in the error,
+  and retries only when that can help. Before, every close became "server closed
+  the connection before end of input" and was retried.
+  - Not retried, one non-recoverable error: key revoked (4401), medical
+    transcription not allowed (4403) and account suspended or closed (4423)
+    raise `AuthenticationError`; no credit left (4402) raises
+    `InsufficientBalanceError`, which was exported but never raised; a refused
+    request (1008 with a text, unless the text names a temporary limit) raises
+    `SessionRefusedError`. All of them carry `close_code` and `close_reason`.
+  - Retried after a pause: too many connections within a minute (1008 without a
+    text; 5, 15, then 40 s) and a busy server (1013; 1, 3, then 8 s, or the wait
+    the API asks for, up to 60 s; each spread by up to a quarter).
+    `conn_options.max_retry` still limits the attempts in a row. When every
+    attempt met a busy server, the last error gives the API's reason.
+  - With LiveKit's `FallbackAdapter`, that pause also comes before the switch to
+    the next provider, and what is said meanwhile does not reach it. Set
+    `FallbackAdapter(max_retry_per_stt=0)` to switch at once; every other
+    interruption then switches too, instead of being retried here first.
+  - Retried when there is audio again: closed after a long time without audio
+    (4008).
+  - Retried as before: every other close.
 - `VoxistSTT(preserve_short_frames=True)`, the new default: mono PCM16 frames
   down to one sample are sent instead of skipped, including a short last frame
   before a flush. 0.12.0 and earlier skipped any frame under 160 bytes (80
@@ -18,7 +71,39 @@ bump may change behaviour).
 - `AudioProcessor.buffer` is computed when read instead of copied after every
   frame, so many tiny frames no longer each copy the pending audio.
 
-## [0.12.0] - Unreleased
+### Fixed
+
+- The last words of a session are no longer cut off when the engine needs more
+  than 0.5 s between two finals at the end, or more than 5 s for the last one
+  while it still sends partial results. The stream now ends when the API says it
+  is done or closes the connection, else after 5 s without an answer and 30 s at
+  most. A self-hosted engine that keeps the connection open can take those 5 s:
+  when it does not send `Done!`, or when its last result has no text.
+- A stream ends as soon as the API says it is done, also when the connection
+  stays open.
+- On Python 3.10 and 3.11, a stream could stop for good when its connection
+  failed at the moment a piece of audio had just been sent, and closing a stream
+  could wait for good. It now reports the error and connects again, and closes.
+- Interruptions far apart no longer add up until the stream gives up: a
+  connection that outlived the connect timeout and still gets answers from the
+  engine starts the count again, also while nobody speaks.
+- An error after the end of the audio no longer fails a stream whose transcripts
+  were delivered (livekit-agents 1.9). When the last connection returned nothing
+  for the speech it was sent, the stream raises `TranscriptLostError`, which says
+  what went wrong, also when earlier connections delivered transcripts.
+- `stride_overlap_ms` that is negative or not below `chunk_duration_ms` raises
+  `ConfigurationError` from `VoxistSTT(...)`. It used to fail in `stream()` and
+  leave a connection open.
+- A cancelled `wait_for_initialization()` no longer leaves the plugin not ready
+  for good.
+- A `stream` closed while it was connecting no longer leaves that connection
+  open.
+- `wait_for_initialization()` and `async with` no longer report a temporary
+  refusal (1008 without a text) as a rejected key, which kept the plugin not
+  ready for good. A revoked key is now permanent there instead of being checked
+  again; an account without credit or suspended can be checked again.
+
+## [0.12.0] - 2026-11-02
 
 ### Added
 
@@ -275,6 +360,7 @@ Last release of the pooled-connection architecture.
 
 First PyPI release.
 
+[0.13.0]: https://github.com/voxist/livekit-plugins-voxist/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/voxist/livekit-plugins-voxist/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/voxist/livekit-plugins-voxist/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/voxist/livekit-plugins-voxist/compare/v0.10.0...v0.11.0

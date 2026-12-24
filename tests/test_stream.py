@@ -115,6 +115,14 @@ class FakeWS:
         self.fail_on_bytes = False  # scripted failure: audio sends reset
         self.hang_on_close = False  # scripted wedge: close() never returns
         self._response = None
+        self.close_code = None
+
+    async def receive(self):
+        """As aiohttp: messages, then CLOSED once the socket has ended."""
+        try:
+            return await self.__anext__()
+        except StopAsyncIteration:
+            return aiohttp.WSMessage(aiohttp.WSMsgType.CLOSED, None, None)
 
     def feed_json(self, obj):
         self.incoming.put_nowait(
@@ -637,8 +645,12 @@ class TestRunOutcome:
         emitted = [c.args[0].type for c in stream._event_ch.send_nowait.call_args_list]
         from livekit.agents.stt import SpeechEventType
 
-        assert SpeechEventType.FINAL_TRANSCRIPT in emitted
-        assert emitted[-1] == SpeechEventType.END_OF_SPEECH
+        assert emitted == [
+            SpeechEventType.START_OF_SPEECH,
+            SpeechEventType.FINAL_TRANSCRIPT,
+            SpeechEventType.END_OF_SPEECH,
+            SpeechEventType.RECOGNITION_USAGE,
+        ]
 
     @pytest.mark.asyncio
     async def test_server_close_before_done_is_an_interruption(self):
@@ -670,12 +682,12 @@ class TestRunOutcome:
         dial.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_drain_timeout_without_any_audio_stays_retryable(self, monkeypatch):
+    async def test_drain_timeout_without_any_audio_completes_empty(self, monkeypatch):
         """
-        A server that ignores Done on a session that never carried audio is
-        a FAILED attempt, not a silent success - and since nothing was
-        consumed, the failure stays retryable (the retry completes empty via
-        the zero-audio short-circuit). end_input() lands AFTER the dial here:
+        A server that ignores Done on a session that never carried audio has
+        lost nothing, and with the input ended no retry could send anything:
+        the session completes empty at once, through the same zero-audio
+        short-circuit a retry used to reach. end_input() lands AFTER the dial:
         landing before it would legitimately skip the dial entirely.
         """
         monkeypatch.setattr(VoxistSTTStream, "SESSION_DRAIN_TIMEOUT_SECONDS", 0.2)
@@ -689,12 +701,11 @@ class TestRunOutcome:
         await asyncio.sleep(0.05)  # dialed; the send loop is waiting on input
         stream.end_input()
 
-        with pytest.raises(APIConnectionError, match="no transcript"):
-            await asyncio.wait_for(run_task, timeout=5.0)
+        await asyncio.wait_for(run_task, timeout=5.0)
         elapsed = loop.time() - start
 
         assert elapsed < 3.0, "the drain must still be bounded"
-        assert not stream._session_complete
+        assert stream._session_complete
         assert ws.sent_text == ["Done"]
 
     @pytest.mark.asyncio
@@ -906,7 +917,8 @@ class TestExhaustedInputRetry:
         stream.end_input()
 
         # Attempt 1: consumes the frame and the sentinel, fails on Done.
-        with pytest.raises(APIConnectionError):
+        # Nothing is left for a retry, so the honest verdict comes at once.
+        with pytest.raises(TranscriptLostError, match="cannot be replayed"):
             await asyncio.wait_for(stream._run(), timeout=5.0)
 
         assert stream._audio_consumed
@@ -950,8 +962,9 @@ class TestExhaustedInputRetry:
         stream._input_ch.send_nowait(speech_frame())
         stream.end_input()  # REAL path: trailing sentinel + close
 
-        # Attempt 1 dies on the frame; the sentinel is still queued.
-        with pytest.raises(APIConnectionError):
+        # Attempt 1 dies on the frame; the sentinel is still queued, and the
+        # same guard already gives the verdict here.
+        with pytest.raises(TranscriptLostError):
             await asyncio.wait_for(stream._run(), timeout=5.0)
         assert stream._audio_consumed
         assert stream._input_ch.qsize() == 1, (
@@ -1104,6 +1117,7 @@ class TestCompletionGate:
         assert emitted == [
             SpeechEventType.START_OF_SPEECH,
             SpeechEventType.END_OF_SPEECH,
+            SpeechEventType.RECOGNITION_USAGE,
         ], f"START_OF_SPEECH must be matched even when the session fails: {emitted}"
         assert not stream._speaking
 
@@ -1133,7 +1147,9 @@ class TestCompletionGate:
         await task
 
         emitted = [c.args[0].type for c in events.send_nowait.call_args_list]
-        assert emitted[-1] == SpeechEventType.END_OF_SPEECH
+        assert [t for t in emitted if t != SpeechEventType.RECOGNITION_USAGE][
+            -1
+        ] == SpeechEventType.END_OF_SPEECH
         assert not stream._speaking
 
     @pytest.mark.asyncio
@@ -1636,6 +1652,88 @@ class TestDefensiveResultProcessing:
 
         with pytest.raises(APIConnectionError, match="Voxist error"):
             await stream._process_result({"type": "error", "message": "boom"})
+
+
+class TestNoTranscriptTextInLogs:
+    """
+    What the caller said never reaches a log, at any level (CWE-532).
+
+    A final can hold a phone number or an e-mail address, and the first 100
+    characters of each one went out at INFO. The credential filter in log.py
+    cannot catch that: it knows key formats, not speech. Every frame that is
+    logged is described by its size or its type, never by its content.
+    """
+
+    SAID = "zero six douze trente-quatre"
+
+    def assert_nothing_said(self, caplog):
+        for word in self.SAID.replace("-", " ").split():
+            assert word not in caplog.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("payload", "expected"),
+        [
+            ({"type": "final", "text": SAID}, f"final: {len(SAID)} characters"),
+            ({"type": "partial", "text": SAID}, f"interim: {len(SAID)} characters"),
+            (SAID, "ignoring non-object frame: str"),
+            ([SAID], "ignoring non-object frame: list"),
+        ],
+    )
+    async def test_result_frames(self, payload, expected, caplog):
+        stream = await make_stream()
+        mock_event_ch(stream)
+
+        with caplog.at_level(logging.DEBUG, logger="livekit.plugins.voxist"):
+            await stream._process_result(payload)
+
+        assert expected in caplog.text
+        self.assert_nothing_said(caplog)
+
+    @pytest.mark.asyncio
+    async def test_labelled_final(self, caplog):
+        stream = await make_stream(config={**DEFAULT_CONFIG, "diarize": True})
+        mock_event_ch(stream)
+
+        with caplog.at_level(logging.DEBUG, logger="livekit.plugins.voxist"):
+            await stream._process_result(
+                {
+                    "type": "final",
+                    "text": self.SAID,
+                    "utterances": [
+                        {"speaker": "S1", "formatted_text": self.SAID}
+                    ],
+                }
+            )
+
+        assert f"final: {len(self.SAID)} characters" in caplog.text
+        self.assert_nothing_said(caplog)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("data", "expected"),
+        [
+            # Truncated JSON is still the caller's words.
+            (f'{{"type": "final", "text": "{SAID}', "invalid JSON received"),
+            (f"Done {SAID}", "Done-prefixed frame before Done was sent"),
+        ],
+    )
+    async def test_raw_frames(self, data, expected, caplog):
+        ws = FakeWS()
+        stream = await make_stream(dial=AsyncMock(return_value=ws))
+        mock_event_ch(stream)
+        stream._ws = ws
+        ws.incoming.put_nowait(
+            SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=data)
+        )
+        ws.end()
+
+        with caplog.at_level(logging.DEBUG, logger="livekit.plugins.voxist"):
+            await asyncio.wait_for(stream._recv_results_task(), timeout=5.0)
+
+        assert expected in caplog.text
+        assert f"{len(data)} characters" in caplog.text
+        self.assert_nothing_said(caplog)
 
 
 class TestSegmentEndSilence:
@@ -2975,7 +3073,11 @@ class TestOversizedFrameIsSlicedNotRejected:
 
         async def scenario():
             stream._input_ch.send_nowait(big)
-            await asyncio.sleep(0.2)
+            stop = time.monotonic() + 10
+            while sum(map(len, ws.sent_bytes)) < frame_bytes * 0.99:
+                if time.monotonic() > stop:
+                    break  # the assertion below reports it
+                await asyncio.sleep(0.02)
             ws.feed_json({"type": "final", "text": "bonjour"})
             await asyncio.sleep(0.05)
             stream._input_ch.close()  # end_input
@@ -4312,6 +4414,7 @@ class TestRoundFourteenRegressions:
         monkeypatch.setattr(
             VoxistSTTStream, "SESSION_DRAIN_TIMEOUT_SECONDS", 0.8, raising=False
         )
+        monkeypatch.setattr(VoxistSTTStream, "SESSION_DRAIN_MAX_SECONDS", 0.8)
         ws = FakeWS()  # never closes
         stream = await make_stream(dial=AsyncMock(return_value=ws))
         mock_event_ch(stream)
@@ -4624,6 +4727,7 @@ class TestRoundSixteenRegressions:
         monkeypatch.setattr(
             VoxistSTTStream, "SESSION_DRAIN_TIMEOUT_SECONDS", 0.8, raising=False
         )
+        monkeypatch.setattr(VoxistSTTStream, "SESSION_DRAIN_MAX_SECONDS", 0.8)
         ws = FakeWS()  # never closes
         stream = await make_stream(dial=AsyncMock(return_value=ws))
         mock_event_ch(stream)

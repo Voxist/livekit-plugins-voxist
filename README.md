@@ -122,6 +122,10 @@ come a little later (up to about half a second) while the stream stays open.
 Ending the input is not affected. `stride_overlap_ms=20` brings the earlier
 behaviour back.
 
+When to keep the earlier behaviour: if your agent mainly takes e-mail addresses
+over the phone, compare both settings. With `stride_overlap_ms=20` a few of
+these words can come out better.
+
 ### End of speech and turn detection
 
 The stream sends `END_OF_SPEECH` after each final transcript. An `AgentSession`

@@ -221,11 +221,13 @@ class TestLabelsOff:
 
 @pytest.mark.integration
 class TestLabelsWithFinals:
-    async def test_times_are_the_callers_with_the_default_overlap(self):
+    async def test_times_are_the_callers_with_an_overlap(self):
         """The engine counts the 20 ms each 100 ms chunk repeats; callers do not."""
         server = await start_server("with-transcript")
         try:
-            events = await run_session(server, 14.3, diarize=True)
+            events = await run_session(
+                server, 14.3, diarize=True, stride_overlap_ms=20
+            )
         finally:
             await server.stop()
         got = finals(events)

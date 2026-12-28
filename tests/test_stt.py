@@ -254,7 +254,7 @@ class TestVoxistSTTConfiguration:
             assert stt._config["sample_rate"] == 16000
             assert stt._config["interim_results"] is True
             assert stt._config["chunk_duration_ms"] == 100
-            assert stt._config["stride_overlap_ms"] == 20
+            assert stt._config["stride_overlap_ms"] == 0
 
     def test_maximal_configuration(self):
         """Test maximal configuration with all parameters."""

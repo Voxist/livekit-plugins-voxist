@@ -610,7 +610,7 @@ class TestUsage:
             await s.finish()
 
         async with Server(handler) as server:
-            stt, metrics = server.stt(), []
+            stt, metrics = server.stt(stride_overlap_ms=20), []
             stt.on("metrics_collected", metrics.append)
             await session(stt, frames=123)
             assert len(server.audio[0]) > 12.3 * 32000 * 1.2, "the overlap is sent"

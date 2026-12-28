@@ -23,7 +23,7 @@ class AudioClock:
     Where a time on one connection falls in the caller's own audio.
 
     The two differ because every full chunk repeats the last
-    ``stride_overlap_ms`` of the one before it, and because a mid-session
+    ``stride_overlap_ms`` of the one before it (none by default), and because a mid-session
     flush() sends silence the caller never spoke. Speaker-label times come on
     the engine's clock and would run ahead by both.
     """

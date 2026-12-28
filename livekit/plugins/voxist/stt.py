@@ -202,7 +202,7 @@ class VoxistSTT(STT):
         connection_timeout: float = 10.0,
         heartbeat_interval: float = 30.0,
         chunk_duration_ms: int = 100,
-        stride_overlap_ms: int = 20,
+        stride_overlap_ms: int = 0,
         preserve_short_frames: bool = True,
         max_reconnect_attempts: int = 10,
         enable_metrics: bool = True,
@@ -238,11 +238,12 @@ class VoxistSTT(STT):
                 Still honoured: it is passed to aiohttp's heartbeat, which is
                 how a dead transport is detected during long silences.
             chunk_duration_ms: Audio chunk size in milliseconds
-            stride_overlap_ms: Chunk overlap for boundary accuracy
+            stride_overlap_ms: How much of the end of each chunk the next one
+                repeats. 0 (default) sends the audio once; 20 is what 0.13.0
+                and earlier did by default.
             preserve_short_frames: Accept PCM16 frames as short as one sample
                 (default), so a short last frame before a flush is sent rather
-                than skipped. False restores the 160-byte minimum. Set
-                stride_overlap_ms=0 separately to avoid repeated samples.
+                than skipped. False restores the 160-byte minimum.
             max_reconnect_attempts: Accepted for backwards compatibility and
                 IGNORED. Retries are owned by livekit's own machinery
                 (conn_options.max_retry on stream()). Passing a non-default

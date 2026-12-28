@@ -28,7 +28,7 @@ from livekit.plugins.voxist.stream import VoxistSTTStream
 DEFAULT_CONFIG = {
     "sample_rate": 16000,
     "chunk_duration_ms": 100,
-    "stride_overlap_ms": 20,
+    "stride_overlap_ms": 0,
     "interim_results": True,
 }
 

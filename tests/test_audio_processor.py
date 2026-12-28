@@ -21,10 +21,10 @@ class TestAudioProcessor:
 
         assert processor.sample_rate == 16000
         assert processor.chunk_duration_ms == 100
-        assert processor.stride_overlap_ms == 20
+        assert processor.stride_overlap_ms == 0
         assert processor.chunk_samples == 1600  # 100ms at 16kHz
-        assert processor.stride_samples == 320   # 20ms at 16kHz
-        assert processor.advance_samples == 1280 # 1600 - 320
+        assert processor.stride_samples == 0
+        assert processor.advance_samples == 1600
         assert len(processor.buffer) == 0
 
     def test_initialization_custom(self):
@@ -109,8 +109,8 @@ class TestAudioProcessor:
         assert len(chunks[0]) == 1600
         assert chunks[0].dtype == np.int16  # Voxist expects raw Int16 PCM
 
-        # Buffer should have stride overlap remaining
-        assert processor.buffered_samples == 320  # 20ms at 16kHz
+        # Nothing is kept to be sent again
+        assert processor.buffered_samples == 0
 
     def test_process_audio_frame_multiple_chunks(self):
         """Test processing audio that produces multiple chunks."""
@@ -122,18 +122,17 @@ class TestAudioProcessor:
 
         chunks = processor.process_audio_frame(frame_data)
 
-        # Should return 3 chunks with overlap
+        # Should return 3 chunks, one after the other
         # Chunk 0: samples 0-1599
-        # Chunk 1: samples 1280-2879 (320 overlap)
-        # Chunk 2: samples 2560-4159 (320 overlap)
+        # Chunk 1: samples 1600-3199
+        # Chunk 2: samples 3200-4799
         assert len(chunks) == 3
 
         for chunk in chunks:
             assert len(chunk) == 1600
             assert chunk.dtype == np.int16  # Voxist expects raw Int16 PCM
 
-        # Remaining buffer: 4800 - (3 * 1280) = 960 samples
-        assert processor.buffered_samples == 960
+        assert processor.buffered_samples == 0
 
     def test_process_audio_frame_partial(self):
         """Test processing audio insufficient for a complete chunk."""
@@ -155,7 +154,7 @@ class TestAudioProcessor:
 
         # Send 3 partial frames (50ms each = 800 samples)
         # Total: 2400 samples → should produce 1 chunk (1600 samples)
-        # with remaining buffer (2400 - 1280 advance = 1120 samples)
+        # with remaining buffer (2400 - 1600 = 800 samples)
         all_chunks = []
         for _i in range(3):
             int16_audio = np.random.randint(-32768, 32767, size=800, dtype=np.int16)
@@ -166,8 +165,7 @@ class TestAudioProcessor:
         # After 3 frames (2400 samples), should have 1 chunk
         assert len(all_chunks) == 1
         assert len(all_chunks[0]) == 1600
-        # Buffer: 2400 - 1280 (advance) = 1120 samples remaining
-        assert processor.buffered_samples == 1120
+        assert processor.buffered_samples == 800
 
     def test_stride_overlap_creates_overlap(self):
         """Test that stride overlap creates proper overlap between chunks."""
@@ -408,8 +406,8 @@ class TestAudioProcessor:
             all_chunks.extend(chunks)
 
         # Total samples: 7400
-        # Expected chunks: (7400 - 320 buffer) / 1280 advance = ~5 chunks
-        assert len(all_chunks) >= 5
+        # 4 chunks of 1600, and 1000 samples wait for the flush
+        assert len(all_chunks) == 4
 
         # All chunks should be correct size
         for chunk in all_chunks:

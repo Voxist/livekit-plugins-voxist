@@ -5,6 +5,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/) (pre-1.0: a minor
 bump may change behaviour).
 
+## [0.14.0]
+
+### Changed
+
+- The audio is no longer sent twice: `stride_overlap_ms` is now 0 by default
+  instead of 20, which repeated the last 20 ms of each chunk at the start of the
+  next. The text gets more accurate. The final text can come a little later (up
+  to about half a second) when a program only sends silence after the speech.
+  `VoxistSTT(stride_overlap_ms=20)` brings the earlier behaviour back.
+
 ## [0.13.0] - 2026-12-24
 
 ### Security
@@ -360,6 +370,7 @@ Last release of the pooled-connection architecture.
 
 First PyPI release.
 
+[0.14.0]: https://github.com/voxist/livekit-plugins-voxist/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/voxist/livekit-plugins-voxist/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/voxist/livekit-plugins-voxist/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/voxist/livekit-plugins-voxist/compare/v0.11.0...v0.11.1

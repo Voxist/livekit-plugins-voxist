@@ -12,8 +12,8 @@ bump may change behaviour).
 - The audio is no longer sent twice: `stride_overlap_ms` is now 0 by default
   instead of 20, which repeated the last 20 ms of each chunk at the start of the
   next. The text gets more accurate. The final text can come a little later (up
-  to about half a second) when a program only sends silence after the speech.
-  `VoxistSTT(stride_overlap_ms=20)` brings the earlier behaviour back.
+  to about half a second) while the stream stays open. Ending the input is not
+  affected. `VoxistSTT(stride_overlap_ms=20)` brings the earlier behaviour back.
 
 ## [0.13.0] - 2026-12-24
 

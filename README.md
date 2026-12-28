@@ -118,9 +118,9 @@ only a producer that pushes its own odd-sized frames is affected.
 
 The audio is sent once. Before 0.14.0, each chunk started with the last 20 ms of
 the one before it; without that, the text is more accurate. The final text can
-come a little later (up to about half a second) when your program only sends
-silence after the speech. `stride_overlap_ms=20` brings the earlier behaviour
-back.
+come a little later (up to about half a second) while the stream stays open.
+Ending the input is not affected. `stride_overlap_ms=20` brings the earlier
+behaviour back.
 
 ### End of speech and turn detection
 

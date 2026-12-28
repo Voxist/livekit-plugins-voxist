@@ -117,14 +117,14 @@ restore the earlier behaviour of skipping frames smaller than 160 bytes
 only a producer that pushes its own odd-sized frames is affected.
 
 The audio is sent once. Before 0.14.0, each chunk started with the last 20 ms of
-the one before it; without that, the text is more accurate. The final text can
-come a little later (up to about half a second) while the stream stays open.
-Ending the input is not affected. `stride_overlap_ms=20` brings the earlier
-behaviour back.
+the one before it; without that, the text is more accurate overall. The final
+text can come a little later (up to about half a second) while the stream stays
+open. Ending the input is not affected. `stride_overlap_ms=20` brings the
+earlier behaviour back.
 
 When to keep the earlier behaviour: if your agent mainly takes e-mail addresses
-over the phone, compare both settings. With `stride_overlap_ms=20` a few of
-these words can come out better.
+over the phone, compare both settings. With `stride_overlap_ms=20`, a few
+words in these addresses can come out better.
 
 ### End of speech and turn detection
 

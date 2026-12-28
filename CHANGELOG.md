@@ -11,12 +11,13 @@ bump may change behaviour).
 
 - The audio is no longer sent twice: `stride_overlap_ms` is now 0 by default
   instead of 20, which repeated the last 20 ms of each chunk at the start of the
-  next. The text gets more accurate. The final text can come a little later (up
-  to about half a second) while the stream stays open. Ending the input is not
-  affected. `VoxistSTT(stride_overlap_ms=20)` brings the earlier behaviour back.
+  next. The text gets more accurate overall. The final text can come a little
+  later (up to about half a second) while the stream stays open. Ending the
+  input is not affected. `VoxistSTT(stride_overlap_ms=20)` brings the earlier
+  behaviour back.
   When to keep the earlier behaviour: if your agent mainly takes e-mail
-  addresses over the phone, compare both settings. With `stride_overlap_ms=20` a
-  few of these words can come out better.
+  addresses over the phone, compare both settings. With `stride_overlap_ms=20`,
+  a few words in these addresses can come out better.
 
 ## [0.13.0] - 2026-12-24
 

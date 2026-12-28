@@ -6,8 +6,9 @@ import pytest
 from livekit import rtc
 from livekit.plugins.voxist import VoxistSTT
 from livekit.plugins.voxist.audio_processor import AudioProcessor
+from livekit.plugins.voxist.models import DEFAULT_CONFIG
 
-from .test_review_findings import Server, listen
+from .test_review_findings import Server, listen, wait_until
 
 pytestmark = pytest.mark.no_auto_mock_token
 
@@ -70,6 +71,7 @@ def resampled(pcm, rate):
 def test_the_default_repeats_nothing():
     assert VoxistSTT(api_key="k")._config["stride_overlap_ms"] == 0
     assert AudioProcessor().advance_samples == AudioProcessor().chunk_samples
+    assert DEFAULT_CONFIG["stride_overlap_ms"] == 0
 
 
 # Shorter than a chunk, exactly one or several, one sample more or less.
@@ -110,6 +112,32 @@ async def test_an_overlap_of_20_ms_can_still_be_set(length):
     pcm = noise(length)
     sent = await wire([pcm], stride_overlap_ms=20)
     np.testing.assert_array_equal(sent, with_overlap(pcm))
+
+
+@pytest.mark.parametrize(
+    "overlap, sizes", [(0, [1600, 1600, 800]), (20, [1600, 1600, 1440])]
+)
+async def test_a_chunk_goes_out_as_soon_as_it_is_full(overlap, sizes):
+    got = []
+
+    async def handler(s, n):
+        async for msg in s.ws:
+            if msg.data == "Done":
+                break
+            got.append(len(msg.data) // 2)
+        await s.final("x")
+        await s.finish()
+
+    async with Server(handler) as server:
+        stt = server.stt(stride_overlap_ms=overlap)
+        stream = stt.stream()
+        pcm = noise(4000)
+        stream.push_frame(rtc.AudioFrame(pcm.tobytes(), 16000, 1, len(pcm)))
+        await wait_until(lambda: len(got) == 2)  # before the input ends
+        stream.end_input()
+        await listen(stream)
+        await stt.aclose()
+    assert got == sizes
 
 
 async def test_an_overlap_starts_again_after_a_flush():

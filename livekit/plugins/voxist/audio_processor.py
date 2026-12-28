@@ -423,7 +423,7 @@ class AudioProcessor:
         # loss was in the OLDEST audio, i.e. the start of every utterance.
         #
         # Feeding at most advance_samples per pass guarantees the buffer never
-        # has to trim: each pass adds less than one chunk's worth of new audio
+        # has to trim: each pass adds at most one chunk's worth of new audio
         # and _extract_available_chunks then consumes everything a full chunk
         # can cover.
         chunks: list[np.ndarray] = []

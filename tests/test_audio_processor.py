@@ -803,9 +803,10 @@ class TestLargeFrameIsAbsorbedLosslessly:
             err_msg="chunk 0 must be the frame's opening audio, not its tail",
         )
 
-    def test_every_sample_is_covered(self):
-        """Stride overlap duplicates audio; nothing may be missing."""
-        p = AudioProcessor(sample_rate=16000)
+    @pytest.mark.parametrize("overlap", [0, 20])
+    def test_every_sample_is_covered(self, overlap):
+        """An overlap duplicates audio; nothing may be missing."""
+        p = AudioProcessor(sample_rate=16000, stride_overlap_ms=overlap)
         samples = 5 * 16000
         # A non-periodic pattern on purpose: an `arange % N` ramp aliases,
         # and with N=3000 the truncated tail started at sample 48000 - an
@@ -845,7 +846,8 @@ class TestLargeFrameIsAbsorbedLosslessly:
         "rate,chunk_ms",
         [(16000, 100), (16000, 500), (48000, 100), (48000, 500), (8000, 100)],
     )
-    def test_no_overflow_branch_is_ever_reached(self, rate, chunk_ms, caplog):
+    @pytest.mark.parametrize("overlap", [0, 20])
+    def test_no_overflow_branch_is_ever_reached(self, rate, chunk_ms, overlap, caplog):
         """
         _add_to_buffer's overflow branches all DISCARD the oldest audio.
 
@@ -855,7 +857,9 @@ class TestLargeFrameIsAbsorbedLosslessly:
         ring buffer. If piecewise feeding ever regresses, one of these lines
         reappears and the utterance loses its opening.
         """
-        p = AudioProcessor(sample_rate=rate, chunk_duration_ms=chunk_ms)
+        p = AudioProcessor(
+            sample_rate=rate, chunk_duration_ms=chunk_ms, stride_overlap_ms=overlap
+        )
         # Many times the 2-second ring buffer, but within the 1MB contract
         # limit so this exercises the buffer rather than frame validation.
         samples = min(rate * 20, (MAX_FRAME_SIZE_BYTES // 2))

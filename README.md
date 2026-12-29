@@ -90,7 +90,7 @@ stt = voxist.VoxistSTT(
     language="fr",
     interim_results=True,
     chunk_duration_ms=100,       # Audio chunk size
-    stride_overlap_ms=20,        # Repeated at each chunk start; less than chunk_duration_ms
+    stride_overlap_ms=0,         # End of each chunk sent again with the next; less than chunk_duration_ms
     preserve_short_frames=True,  # Keep PCM16 frames under 160 bytes (False skips them)
     connection_timeout=10.0,     # Bounds the token exchange and the dial
     punctuation_mode=None,       # "Dictated" keeps spoken punctuation (fr only, gateway V2 flag)
@@ -106,7 +106,7 @@ takes. `sample_rate` is still accepted and no longer changes anything.
 
 With `enable_metrics=True` (the default), the STT emits LiveKit's
 `metrics_collected` event about every 5 s of audio and at the end of a stream.
-Its `audio_duration` counts the audio you pushed, without the repeated overlap
+Its `audio_duration` counts the audio you pushed, without any overlap you set
 and without the silence a `flush()` adds. Audio skipped because the connection
 could not keep up is not counted.
 
@@ -114,9 +114,17 @@ Frames are kept down to one sample (`preserve_short_frames=True`, the
 default), including a short last frame before a flush. Set it to `False` to
 restore the earlier behaviour of skipping frames smaller than 160 bytes
 (80 samples). Frames from livekit-agents' own resampler are larger than that;
-only a producer that pushes its own odd-sized frames is affected. This option
-leaves the configured overlap unchanged. Set `stride_overlap_ms=0` separately
-to avoid repeating boundary samples.
+only a producer that pushes its own odd-sized frames is affected.
+
+The audio is sent once. Before 0.14.0, each chunk started with the last 20 ms of
+the one before it; without that, the text is more accurate overall. The final
+text can come a little later (up to about half a second) while the stream stays
+open. Ending the input is not affected. `stride_overlap_ms=20` brings the
+earlier behaviour back.
+
+When to keep the earlier behaviour: if your agent mainly takes e-mail addresses
+over the phone, compare both settings. With `stride_overlap_ms=20`, a few
+words in these addresses can come out better.
 
 ### End of speech and turn detection
 

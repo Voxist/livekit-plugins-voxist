@@ -610,7 +610,7 @@ class TestUsage:
             await s.finish()
 
         async with Server(handler) as server:
-            stt, metrics = server.stt(), []
+            stt, metrics = server.stt(stride_overlap_ms=20), []
             stt.on("metrics_collected", metrics.append)
             await session(stt, frames=123)
             assert len(server.audio[0]) > 12.3 * 32000 * 1.2, "the overlap is sent"
@@ -699,7 +699,9 @@ class TestLabelTimes:
         assert final.end_time == pytest.approx(3.0, abs=0.05)
         assert sum(m.audio_duration for m in metrics) == pytest.approx(2.0)
 
-    async def test_a_new_connection_starts_its_own_count(self):
+    # With 20 ms sent twice, 0.5 s and 1.0 s on the wire are 0.41 s and 0.81 s.
+    @pytest.mark.parametrize("overlap, start, end", [(0, 0.5, 1.0), (20, 0.41, 0.81)])
+    async def test_a_new_connection_starts_its_own_count(self, overlap, start, end):
         async def handler(s, n):
             await s.ws.send_json({"type": "diarization", "status": "on"})
             if n == 0:
@@ -712,7 +714,7 @@ class TestLabelTimes:
             await s.finish()
 
         async with Server(handler) as server:
-            stt = server.stt(diarize=True)
+            stt = server.stt(diarize=True, stride_overlap_ms=overlap)
             stream = stt.stream(conn_options=APIConnectOptions(retry_interval=0.01))
             stream.push_frame(tone())
             stream.flush()  # silence that only the first connection gets
@@ -726,8 +728,8 @@ class TestLabelTimes:
             offset = stream.start_time_offset
             await stt.aclose()
         final = next(e.alternatives[0] for e in events if e.type == FINAL)
-        assert final.start_time - offset == pytest.approx(0.41, abs=0.03)
-        assert final.end_time - offset == pytest.approx(0.81, abs=0.03)
+        assert final.start_time - offset == pytest.approx(start, abs=0.03)
+        assert final.end_time - offset == pytest.approx(end, abs=0.03)
 
 
 async def nothing(s, n):

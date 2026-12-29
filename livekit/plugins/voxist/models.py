@@ -82,7 +82,7 @@ DEFAULT_CONFIG = {
     'connection_timeout': 10.0,
     'heartbeat_interval': 30.0,
     'chunk_duration_ms': 100,
-    'stride_overlap_ms': 20,
+    'stride_overlap_ms': 0,
     'max_reconnect_attempts': 10,
     'reconnect_backoff': 1.0,
     'max_backoff': 30.0,

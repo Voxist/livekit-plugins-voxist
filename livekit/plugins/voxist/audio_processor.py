@@ -19,7 +19,8 @@ class AudioProcessor:
     Optimized audio processing pipeline with NumPy vectorization.
 
     Chunks Int16 PCM audio for Voxist WebSocket API,
-    with 100ms chunking and 20ms stride overlap for improved boundary accuracy.
+    in 100ms chunks that follow one another; stride_overlap_ms repeats the end
+    of each chunk at the start of the next.
 
     NOTE: Voxist expects raw Int16 PCM bytes, NOT Float32.
 
@@ -45,7 +46,7 @@ class AudioProcessor:
         self,
         sample_rate: int = 16000,
         chunk_duration_ms: int = 100,
-        stride_overlap_ms: int = 20,
+        stride_overlap_ms: int = 0,
         target_sample_rate: int = 16000,
         *,
         preserve_short_frames: bool = True,
@@ -56,7 +57,7 @@ class AudioProcessor:
         Args:
             sample_rate: Input audio sample rate in Hz (default: 16000)
             chunk_duration_ms: Chunk size in milliseconds (default: 100)
-            stride_overlap_ms: Overlap between chunks in milliseconds (default: 20)
+            stride_overlap_ms: Overlap between chunks in milliseconds (default: 0)
             target_sample_rate: Output sample rate for Voxist (default: 16000)
             preserve_short_frames: Accept aligned PCM16 down to one sample
                 (default). False restores the 160-byte minimum.
@@ -339,7 +340,7 @@ class AudioProcessor:
 
     def _extract_available_chunks(self) -> list[np.ndarray]:
         """
-        Extract all available complete chunks from buffer with stride overlap.
+        Extract all available complete chunks from buffer.
 
         Returns:
             List of Int16 NumPy arrays ready for transmission
@@ -361,17 +362,17 @@ class AudioProcessor:
             output_chunk = self.resample(chunk)
             chunks.append(output_chunk)
 
-            # Advance read position by stride (creates overlap for next chunk)
+            # Advance by the chunk less the overlap, if one is set
             self._read_pos += self.advance_samples
 
         return chunks
 
     def process_audio_frame(self, frame_data: bytes) -> list[np.ndarray]:
         """
-        Process incoming audio frame into fixed-size Int16 chunks with overlap.
+        Process incoming audio frame into fixed-size Int16 chunks.
 
-        Maintains internal buffer for partial frames and applies stride overlap
-        for improved accuracy at chunk boundaries.
+        Maintains internal buffer for partial frames and applies the stride
+        overlap, if one is set.
 
         Args:
             frame_data: Raw audio bytes (Int16 PCM format)
@@ -387,9 +388,9 @@ class AudioProcessor:
         Example:
             # Process 200ms of audio (3200 samples)
             chunks = processor.process_audio_frame(audio_bytes)
-            # Returns 2 chunks with 20ms overlap:
+            # Returns 2 chunks:
             #   chunk[0]: samples 0-1599
-            #   chunk[1]: samples 1280-2879 (320 sample overlap)
+            #   chunk[1]: samples 1600-3199
         """
         # Validate frame data (SEC-004)
         if not self._validate_frame(frame_data):
@@ -422,7 +423,7 @@ class AudioProcessor:
         # loss was in the OLDEST audio, i.e. the start of every utterance.
         #
         # Feeding at most advance_samples per pass guarantees the buffer never
-        # has to trim: each pass adds less than one chunk's worth of new audio
+        # has to trim: each pass adds at most one chunk's worth of new audio
         # and _extract_available_chunks then consumes everything a full chunk
         # can cover.
         chunks: list[np.ndarray] = []

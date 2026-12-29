@@ -5,7 +5,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/) (pre-1.0: a minor
 bump may change behaviour).
 
-## [0.14.0]
+## [0.14.0] - 2026-12-29
 
 ### Changed
 
@@ -15,6 +15,7 @@ bump may change behaviour).
   later (up to about half a second) while the stream stays open. Ending the
   input is not affected. `VoxistSTT(stride_overlap_ms=20)` brings the earlier
   behaviour back.
+
   When to keep the earlier behaviour: if your agent mainly takes e-mail
   addresses over the phone, compare both settings. With `stride_overlap_ms=20`,
   a few words in these addresses can come out better.

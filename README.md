@@ -163,13 +163,16 @@ as fast as it arrives, so the final comes about that much sooner.
 in the middle of a phone number or a date said with a short pause.
 
 ```python
+from livekit.agents import AgentSession, inference
+
 stt = voxist.VoxistSTT(
     language="fr",
     flush_silence_seconds=1.3,  # 2.0 with language="fr-medical"
 )
 session = AgentSession(
     stt=stt,
-    # vad=..., llm=..., tts=...
+    vad=inference.VAD(model="silero", min_silence_duration=0.5),
+    # llm=..., tts=...
     turn_handling={
         "endpointing": {"min_delay": 0.8},
         "interruption": {"min_words": 1},
@@ -182,13 +185,25 @@ def _on_user_state(ev):
         stt.flush_streams()
 ```
 
+- **When to call it:** about half a second after the last sound, which is what
+  `min_silence_duration=0.5` does in the example. Without it, LiveKit's built-in
+  detector reports the end of speech after 0.25 s. The sooner you call, the more
+  often the call falls into a short pause before the last word. It can then cut
+  that word off, and a longer silence does not bring it back. The final also comes
+  late more often; if you keep the early call, send 1.7 s for `fr` or 2.2 s for
+  `fr-medical`. The cost of 0.5 s: the rest of the agent also learns of the end of
+  speech about a quarter of a second later, so replies can start a little later.
+  `min_delay` counts from the end of speech, so with these values the final has
+  about 0.3 s to arrive after the call. If it often takes longer on your
+  connection, raise `min_delay` as well, for example to 1.1; otherwise LiveKit can
+  end a turn that already has a final without its last words.
 - **How much silence:** about 1.3 s for a final right away, 2.0 s for the medical
   model (`fr-medical`). It goes out in 100 ms chunks, rounded to the nearest whole
   chunk (half to even: 1.25 s sends 1.2 s), and the injected audio is billed.
-  Now and then the final still comes a little later, up to about a second; no
-  words are lost. A later final is more frequent when `flush_streams()` is called
-  sooner than about half a second after the last sound. A longer silence, such as
-  2.3 s for `fr` or 2.5 s for `fr-medical`, makes this rarer.
+  Now and then the final still comes a little later, up to about a second, with
+  the same words as one that comes right away. A longer silence, such as 2.3 s for
+  `fr` or 2.5 s for `fr-medical`, makes a later final rarer. Even after the last
+  word, the call can now and then change that word. We tested this in French only.
 - **Pauses:** a caller who stops briefly inside a sentence can get two finals for
   it, sometimes with the word next to the stop written twice. LiveKit joins them
   into one turn as long as the caller goes on within the delay. A pause of about 1

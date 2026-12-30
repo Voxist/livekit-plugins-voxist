@@ -185,6 +185,9 @@ def _on_user_state(ev):
 - **How much silence:** about 1.3 s for a final right away, 2.0 s for the medical
   model (`fr-medical`). It goes out in 100 ms chunks, rounded to the nearest whole
   chunk (half to even: 1.25 s sends 1.2 s), and the injected audio is billed.
+  Now and then the final still comes a little later, up to about a second; no
+  words are lost. A longer silence, such as 2.3 (2.5 for `fr-medical`), makes
+  this rarer.
 - **Pauses:** a caller who stops briefly inside a sentence can get two finals for
   it, sometimes with the word next to the stop written twice. LiveKit joins them
   into one turn as long as the caller goes on within the delay. A pause of about 1

@@ -2998,6 +2998,20 @@ class VoxistSTTStream(RecognizeStream):
         return turns or None
 
     @staticmethod
+    def _word_metadata(data: dict) -> dict[str, bool] | None:
+        """
+        {"continues_word": True} when the API says that this text goes on with
+        the last word of the final before, else None.
+
+        LiveKit puts a space between two finals whatever they hold, so the
+        mark is handed on in SpeechData.metadata for the agent to use. Only a
+        real `true` counts: a missing field says nothing about the word.
+        """
+        if data.get("continues_word") is True:
+            return {"continues_word": True}
+        return None
+
+    @staticmethod
     def _extract_confidence(data: dict) -> float:
         """
         Server-supplied confidence, hardened like "text" already is.
@@ -3177,6 +3191,7 @@ class VoxistSTTStream(RecognizeStream):
                             language=self._speech_language,
                             text=text,
                             confidence=self._extract_confidence(data),
+                            metadata=self._word_metadata(data),
                         )
                     ],
                 )
@@ -3203,6 +3218,7 @@ class VoxistSTTStream(RecognizeStream):
                             language=self._speech_language,
                             text=text,
                             confidence=confidence,
+                            metadata=self._word_metadata(data),
                         )
                     ]
                     self._event_ch.send_nowait(
@@ -3221,7 +3237,7 @@ class VoxistSTTStream(RecognizeStream):
                     )
                     offset = self._label_time_offset()
                     clock = self._audio_clock.caller_seconds
-                    for turn in turns:
+                    for index, turn in enumerate(turns):
                         self._event_ch.send_nowait(
                             SpeechEvent(
                                 type=SpeechEventType.FINAL_TRANSCRIPT,
@@ -3241,6 +3257,13 @@ class VoxistSTTStream(RecognizeStream):
                                             clock(turn.end) + offset
                                             if turn.end is not None
                                             else 0.0
+                                        ),
+                                        # Only the first turn touches the
+                                        # final before.
+                                        metadata=(
+                                            self._word_metadata(data)
+                                            if index == 0
+                                            else None
                                         ),
                                     )
                                 ],

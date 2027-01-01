@@ -1128,6 +1128,18 @@ class TestDialLimiterRegistryLifetime:
         assert connection._dial_limiters == {}
 
 
+class TestContinuesWordOnTheDialUrl:
+    """The API sends the mark for a word in two finals only to who asks."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("language", ["fr", "fr-medical", "en"])
+    async def test_every_dial_asks_once(self, monkeypatch, language):
+        dialer, captured = _dialer_capturing_url(monkeypatch)
+        await dialer.dial(language, 16000, punctuation_mode="Dictated")
+        assert captured[0].count("continues_word=") == 1
+        assert "&continues_word=true" in captured[0]
+
+
 class TestPunctuationModeOnTheDialUrl:
     """
     punctuation_mode rides the connect URL, verified live: with 'Dictated' the

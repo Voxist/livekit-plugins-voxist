@@ -13,9 +13,8 @@ bump may change behaviour).
   when the API marks the second one, its `SpeechData` carries
   `metadata={"continues_word": True}`, on finals and interims. The text does not
   change. The README has an example for your agent. To ask for the mark, the
-  connection to the API now always carries `continues_word=true` in its URL. Not
-  every version of the API sends the mark yet; without it, everything stays as in
-  0.14.0.
+  connection to the API now always carries `continues_word=true` in its URL. The
+  API you use may not send the mark yet; without it, everything stays as in 0.14.0.
 
 ## [0.14.0] - 2026-12-29
 

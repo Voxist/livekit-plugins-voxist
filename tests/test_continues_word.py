@@ -25,7 +25,7 @@ async def events_for(*messages, **options):
     stream = plugin.stream()
     try:
         sent = []
-        stream._event_ch = SimpleNamespace(send_nowait=sent.append)
+        stream._event_ch = SimpleNamespace(send_nowait=sent.append, close=lambda: None)
         for message in messages:
             await stream._process_result(message)
         return sent

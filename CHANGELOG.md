@@ -12,7 +12,8 @@ bump may change behaviour).
 - A word that the API sends in two finals ("No", then "n") can be put together:
   when the API marks the second one, its `SpeechData` carries
   `metadata={"continues_word": True}`, on finals and interims. The text does not
-  change. The README has an example for your agent.
+  change. The README has an example for your agent. To ask for the mark, the
+  connection to the API now always carries `continues_word=true` in its URL.
 
 ## [0.14.0] - 2026-12-29
 

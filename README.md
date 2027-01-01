@@ -239,12 +239,14 @@ itself stays as it is. Your agent can then put the word together before the
 language model reads it:
 
 ```python
+from collections import deque
+
 from livekit.agents import Agent, stt
 
 class MyAgent(Agent):
     def __init__(self):
         super().__init__(instructions="...")
-        self._finals = []  # (text, goes on with the word before)
+        self._finals = deque(maxlen=100)  # (text, goes on with the word before)
 
     async def stt_node(self, audio, model_settings):
         async for ev in Agent.default.stt_node(self, audio, model_settings):
@@ -259,17 +261,20 @@ class MyAgent(Agent):
             yield ev
 
     async def on_user_turn_completed(self, turn_ctx, new_message):
-        finals, self._finals = self._finals, []
+        finals = list(self._finals)
         said = new_message.text_content
-        # The turn is made of the last finals; find where it starts.
-        for start in range(len(finals) - 1, -1, -1):
-            turn = finals[start:]
-            if " ".join(text for text, _ in turn) == said:
-                joined = turn[0][0]
-                for text, mark in turn[1:]:
-                    joined += text if mark else " " + text
-                new_message.content = [joined]
-                break
+        # Find the finals this turn is made of. Older ones can be left from a turn
+        # that was dropped, newer ones can already belong to the next turn.
+        for start in range(len(finals)):
+            for end in range(start + 1, len(finals) + 1):
+                turn = finals[start:end]
+                if " ".join(text for text, _ in turn) == said:
+                    joined = turn[0][0]
+                    for text, mark in turn[1:]:
+                        joined += text if mark else " " + text
+                    new_message.content = [joined]
+                    self._finals = deque(finals[end:], maxlen=100)
+                    return
 ```
 
 - This works while both pieces are in the same turn, so mostly when the caller goes
@@ -277,7 +282,11 @@ class MyAgent(Agent):
   second piece comes.
 - If LiveKit has already started a reply on the text with the space, it drops that
   reply and starts again, so this one comes a little later.
-- The transcript events of the session still show the two pieces.
+- The transcript events of the session still show the two pieces. Realtime models
+  that listen to the audio themselves do not use this text.
+- With a `stt_node` of its own, an agent opens a new connection to the API when it
+  takes over from another agent; LiveKit keeps the old one only for the default
+  `stt_node`.
 - A missing mark says nothing: it does not mean that a new word begins.
 
 ## Text-to-Speech (`VoxistTTS`)

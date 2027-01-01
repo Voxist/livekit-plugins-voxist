@@ -150,6 +150,28 @@ class TestTheReadmeExample:
         )
         assert text == "Non"
 
+    async def test_a_final_of_the_next_turn_does_not_stop_it(self, monkeypatch):
+        """A final can arrive after the turn ended, before the agent's hook runs."""
+        agent = example_agent()
+        early = [final("No"), final("n", True), final("je vou")]
+        assert await self.turn(agent, monkeypatch, early, "No n") == "Non"
+        # ... and the next turn still has it.
+        rest = [final("drai", True)]
+        assert await self.turn(agent, monkeypatch, rest, "je vou drai") == "je voudrai"
+
+    async def test_finals_are_used_once(self, monkeypatch):
+        """The same words later, without a mark, are not joined by an old mark."""
+        agent = example_agent()
+        assert await self.turn(agent, monkeypatch, [final("No"), final("n", True)], "No n") == "Non"
+        assert await self.turn(agent, monkeypatch, [final("No"), final("n")], "No n") == "No n"
+
+    async def test_the_list_of_finals_is_bounded(self, monkeypatch):
+        """A session whose turns never reach the hook must not grow for ever."""
+        agent = example_agent()
+        await self.turn(agent, monkeypatch, [final("euh")] * 5000, "autre chose")
+        assert len(agent._finals) <= 100
+        assert await self.turn(agent, monkeypatch, [final("No"), final("n", True)], "No n") == "Non"
+
     async def test_a_message_that_does_not_match_is_left_alone(self, monkeypatch):
         text = await self.turn(
             example_agent(), monkeypatch, [final("No"), final("n", True)], "autre chose"

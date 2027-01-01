@@ -5,6 +5,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/) (pre-1.0: a minor
 bump may change behaviour).
 
+## [Unreleased]
+
+### Added
+
+- A word that the API sends in two finals ("No", then "n") can be put together:
+  when the API marks the second one, its `SpeechData` carries
+  `metadata={"continues_word": True}`, on finals and interims. The text does not
+  change. The README has an example for your agent.
+
 ## [0.14.0] - 2026-12-29
 
 ### Changed

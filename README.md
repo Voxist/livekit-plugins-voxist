@@ -229,6 +229,57 @@ def _on_user_state(ev):
 
 Call `flush_streams()` from the event loop the streams run on.
 
+### A word that comes in two finals
+
+In French (`fr`), one word can now and then come in two finals: "No", then "n".
+LiveKit puts a space between two finals, so the language model would read "No n".
+When the API can tell that a final goes on with the last word of the one before,
+the plugin sets `metadata={"continues_word": True}` on its `SpeechData`. The text
+itself stays as it is. Your agent can then put the word together before the
+language model reads it:
+
+```python
+from livekit.agents import Agent, stt
+
+class MyAgent(Agent):
+    def __init__(self):
+        super().__init__(instructions="...")
+        self._finals = []  # (text, goes on with the word before)
+
+    async def stt_node(self, audio, model_settings):
+        async for ev in Agent.default.stt_node(self, audio, model_settings):
+            if (
+                isinstance(ev, stt.SpeechEvent)
+                and ev.type == stt.SpeechEventType.FINAL_TRANSCRIPT
+                and ev.alternatives
+            ):
+                data = ev.alternatives[0]
+                mark = (data.metadata or {}).get("continues_word", False)
+                self._finals.append((data.text, mark))
+            yield ev
+
+    async def on_user_turn_completed(self, turn_ctx, new_message):
+        finals, self._finals = self._finals, []
+        said = new_message.text_content
+        # The turn is made of the last finals; find where it starts.
+        for start in range(len(finals) - 1, -1, -1):
+            turn = finals[start:]
+            if " ".join(text for text, _ in turn) == said:
+                joined = turn[0][0]
+                for text, mark in turn[1:]:
+                    joined += text if mark else " " + text
+                new_message.content = [joined]
+                break
+```
+
+- This works while both pieces are in the same turn, so mostly when the caller goes
+  on speaking. If the caller says one word and stops, the turn can end before the
+  second piece comes.
+- If LiveKit has already started a reply on the text with the space, it drops that
+  reply and starts again, so this one comes a little later.
+- The transcript events of the session still show the two pieces.
+- A missing mark says nothing: it does not mean that a new word begins.
+
 ## Text-to-Speech (`VoxistTTS`)
 
 Streaming synthesis over voxist-tts's text-streaming WebSocket,

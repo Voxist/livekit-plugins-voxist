@@ -285,8 +285,8 @@ class MyAgent(Agent):
 - The transcript events of the session still show the two pieces. Realtime models
   that listen to the audio themselves do not use this text.
 - With a `stt_node` of its own, an agent opens a new connection to the API when it
-  takes over from another agent; LiveKit keeps the old one only for the default
-  `stt_node`.
+  takes over from another agent; LiveKit keeps the old one only when both agents use
+  the default `stt_node`.
 - A missing mark says nothing: it does not mean that a new word begins.
 
 ## Text-to-Speech (`VoxistTTS`)

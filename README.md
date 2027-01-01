@@ -229,6 +229,71 @@ def _on_user_state(ev):
 
 Call `flush_streams()` from the event loop the streams run on.
 
+### A word that comes in two finals
+
+In French (`fr`), one word can now and then come in two finals: "No", then "n".
+LiveKit puts a space between two finals, so the language model would read "No n".
+When the API can tell that a final goes on with the last word of the one before,
+the plugin sets `metadata={"continues_word": True}` on its `SpeechData` (on interims
+too). The text itself stays as it is. Your agent can then put the word together before the
+language model reads it:
+
+```python
+from collections import deque
+
+from livekit.agents import Agent, stt
+
+class MyAgent(Agent):
+    def __init__(self):
+        super().__init__(instructions="...")
+        self._finals = deque(maxlen=100)  # (text, goes on with the word before)
+
+    async def stt_node(self, audio, model_settings):
+        async for ev in Agent.default.stt_node(self, audio, model_settings):
+            if (
+                isinstance(ev, stt.SpeechEvent)
+                and ev.type == stt.SpeechEventType.FINAL_TRANSCRIPT
+                and ev.alternatives
+                and ev.alternatives[0].text
+            ):
+                data = ev.alternatives[0]
+                mark = (data.metadata or {}).get("continues_word", False)
+                self._finals.append((data.text, mark))
+            yield ev
+
+    async def on_user_turn_completed(self, turn_ctx, new_message):
+        # Other code for this hook goes here: the loop below ends it with `return`.
+        finals = list(self._finals)
+        said = new_message.text_content
+        # Find the finals this turn is made of. Older ones can be left from a turn
+        # that was dropped, newer ones can already belong to the next turn.
+        for start in range(len(finals)):
+            for end in range(start + 1, len(finals) + 1):
+                turn = finals[start:end]
+                if " ".join(text for text, _ in turn) == said:
+                    joined = turn[0][0]
+                    for text, mark in turn[1:]:
+                        joined += text if mark else " " + text
+                    new_message.content = [joined]
+                    self._finals = deque(finals[end:], maxlen=100)
+                    return
+```
+
+- This works when both pieces have come as finals in the same turn, so mostly when
+  the caller goes on speaking. If the caller says one word and stops, the turn can end before the
+  second piece comes.
+- If LiveKit has already started a reply on the text with the space, it drops that
+  reply and starts again, so this one comes a little later.
+- The transcript events of the session still show the two pieces. Realtime models
+  that listen to the audio themselves do not use this text.
+- With an `stt_node` of its own, an agent opens a new connection to the API when it
+  takes over from another agent; LiveKit keeps the old one only when both agents use
+  the default `stt_node`.
+- The API you use may not send the mark yet. Without it, nothing changes.
+- A missing mark says nothing: it does not mean that a new word begins. For example,
+  a word can come without it when its first piece was written as a number ("7", then
+  "embre" for "septembre").
+
 ## Text-to-Speech (`VoxistTTS`)
 
 Streaming synthesis over voxist-tts's text-streaming WebSocket,

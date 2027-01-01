@@ -104,7 +104,10 @@ async def test_every_sample_is_sent_once_at_other_rates(rate):
     pcm = noise(rate)  # one second
     expected = resampled(pcm, rate)
     assert len(expected) == pytest.approx(16000, abs=20)
-    np.testing.assert_array_equal(await wire([pcm], rate=rate), expected)
+    # Not exact: LiveKit's resampler alone can give samples that differ by up to
+    # 2 between two runs on the same input. A lost or repeated sample would shift
+    # this noise and differ by thousands.
+    np.testing.assert_allclose(await wire([pcm], rate=rate), expected, rtol=0, atol=3)
 
 
 @pytest.mark.parametrize("length", LENGTHS)

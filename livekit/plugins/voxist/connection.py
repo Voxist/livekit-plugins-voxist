@@ -664,6 +664,11 @@ class VoxistDialer:
             ws_url = (
                 f"{token_url}{separator}lang={safe_language}"
                 f"&sample_rate={safe_rate}"
+                # Asks for "continues_word": true on a message that goes on
+                # with the last word of the final before ("No", then "n").
+                # Only an answer to this request carries it, the text stays
+                # the same, and an API that does not know it ignores it.
+                "&continues_word=true"
             )
             # The gateway reads punctuation_mode from the connect URL
             # alongside lang and sample_rate. Verified live against

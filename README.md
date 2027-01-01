@@ -287,7 +287,10 @@ class MyAgent(Agent):
 - With a `stt_node` of its own, an agent opens a new connection to the API when it
   takes over from another agent; LiveKit keeps the old one only when both agents use
   the default `stt_node`.
-- A missing mark says nothing: it does not mean that a new word begins.
+- Not every version of the API sends the mark yet. Without it, nothing changes.
+- A missing mark says nothing: it does not mean that a new word begins. For example,
+  a word can come without it when its first piece was written as a number ("7", then
+  "embre" for "septembre").
 
 ## Text-to-Speech (`VoxistTTS`)
 
